@@ -9,6 +9,7 @@ const KIND_COUNT: usize = 11;
 const ROWS_PER_PAGE: usize = 5;
 const DEBOUNCE_MS: u64 = 30;
 const LONG_PRESS_MS: u64 = 800;
+const SETUP_PRESS_MS: u64 = 3_000;
 
 const GROUPS: [&[Kind]; 4] = [
     &[Kind::Temperature, Kind::Humidity],
@@ -72,6 +73,7 @@ enum Page {
 pub struct Screen {
     pub lines: [String<10>; 6],
     pub home_temperature: Option<String<10>>,
+    pub wifi_connected: bool,
 }
 
 impl Screen {
@@ -79,6 +81,7 @@ impl Screen {
         Self {
             lines: core::array::from_fn(|_| String::new()),
             home_temperature: None,
+            wifi_connected: false,
         }
     }
 }
@@ -333,6 +336,7 @@ fn value_text(kind: Kind, measurement: Option<Measurement>, label: bool) -> Stri
 pub enum ButtonEvent {
     Short,
     Long,
+    Setup,
 }
 
 pub struct Button {
@@ -341,6 +345,7 @@ pub struct Button {
     changed_at: u64,
     pressed_at: u64,
     long_fired: bool,
+    setup_fired: bool,
 }
 
 impl Button {
@@ -351,6 +356,7 @@ impl Button {
             changed_at: 0,
             pressed_at: 0,
             long_fired: false,
+            setup_fired: false,
         }
     }
 
@@ -364,6 +370,7 @@ impl Button {
             if self.stable {
                 self.pressed_at = self.changed_at;
                 self.long_fired = false;
+                self.setup_fired = false;
             } else if !self.long_fired {
                 return Some(
                     if self.changed_at.saturating_sub(self.pressed_at) >= LONG_PRESS_MS {
@@ -381,6 +388,14 @@ impl Button {
         {
             self.long_fired = true;
             return Some(ButtonEvent::Long);
+        }
+        if self.stable
+            && self.raw
+            && !self.setup_fired
+            && now_ms.saturating_sub(self.pressed_at) >= SETUP_PRESS_MS
+        {
+            self.setup_fired = true;
+            return Some(ButtonEvent::Setup);
         }
         None
     }
@@ -679,5 +694,18 @@ mod tests {
         button.update(true, 30);
         button.update(false, 799);
         assert_eq!(button.update(false, 829), Some(ButtonEvent::Short));
+    }
+
+    #[test]
+    fn setup_hold_preserves_home_event_without_repeating_or_advancing() {
+        let mut button = Button::new();
+        assert_eq!(button.update(true, 0), None);
+        assert_eq!(button.update(true, 30), None);
+        assert_eq!(button.update(true, 800), Some(ButtonEvent::Long));
+        assert_eq!(button.update(true, 2_999), None);
+        assert_eq!(button.update(true, 3_000), Some(ButtonEvent::Setup));
+        assert_eq!(button.update(true, 4_000), None);
+        assert_eq!(button.update(false, 4_010), None);
+        assert_eq!(button.update(false, 4_040), None);
     }
 }

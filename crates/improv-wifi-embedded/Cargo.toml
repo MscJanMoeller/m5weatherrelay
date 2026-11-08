@@ -1,0 +1,23 @@
+[package]
+name = "improv-wifi-embedded"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+ble = ["dep:embassy-futures", "dep:embassy-time", "dep:static_cell", "dep:trouble-host"]
+
+[dependencies]
+heapless = "0.9"
+zeroize = { version = "1", default-features = false }
+embassy-futures = { version = "0.1", optional = true }
+embassy-time = { version = "0.5", optional = true }
+static_cell = { version = "2", optional = true }
+trouble-host = { version = "0.7", optional = true, features = ["derive", "default-packet-pool-mtu-255"] }
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+critical-section = { version = "1", features = ["std"] }
+embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }

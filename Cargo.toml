@@ -2,41 +2,53 @@
 name = "m5weatherrelay"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "MIT"
 publish = false
 
 [workspace]
-members = ["crates/rf-receiver", "crates/rf-sensor", "crates/rf-ecowitt"]
+members = ["crates/rf-receiver", "crates/rf-sensor", "crates/rf-ecowitt", "crates/improv-wifi-embedded"]
 resolver = "3"
 
 [features]
+verbose-rf-logs = []
 ws90-433 = []
 ws90-915 = []
 ws90-920 = []
 
 [dependencies]
 display-interface = "0.5"
+crc = "3"
 embedded-hal = "1"
 embedded-graphics = "0.8"
 embassy-futures = "0.1"
 heapless = "0.9"
+improv-wifi-embedded = { path = "crates/improv-wifi-embedded" }
+postcard = { version = "1", default-features = false }
 rf-ecowitt = { path = "crates/rf-ecowitt" }
 rf-receiver = { path = "crates/rf-receiver" }
 rf-sensor = { path = "crates/rf-sensor" }
+serde = { version = "1", default-features = false, features = ["derive"] }
 ssd1306 = { version = "0.10", features = ["async"] }
+zeroize = { version = "1", default-features = false }
 
 [target.'cfg(target_arch = "riscv32")'.dependencies]
 display-interface-spi = "0.5"
-embassy-embedded-hal = "0.4"
-embassy-executor = "0.9"
-embassy-sync = "0.7"
+embassy-embedded-hal = "0.6"
+embassy-executor = "0.10"
+embassy-net = { version = "0.8", features = ["dhcpv4", "dhcpv4-hostname", "medium-ethernet"] }
+embassy-sync = "0.8"
 embassy-time = "0.5"
-esp-backtrace = { version = "0.18", features = ["esp32c6", "panic-handler", "println"] }
-esp-bootloader-esp-idf = { version = "0.4", features = ["esp32c6"] }
-esp-hal = { version = "=1.0.0", features = ["esp32c6", "unstable"] }
-esp-rtos = { version = "0.2", features = ["esp32c6", "embassy"] }
-esp-println = { version = "0.16", features = ["esp32c6"] }
+esp-alloc = { version = "0.11", features = ["esp32c6"] }
+esp-backtrace = { version = "0.20", features = ["esp32c6", "panic-handler", "println"] }
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32c6"] }
+esp-hal = { version = "~1.2.0", features = ["esp32c6", "unstable"] }
+esp-radio = { version = "=1.0.0-beta.1", features = ["esp32c6", "wifi", "ble", "coex", "unstable"] }
+esp-rtos = { version = "0.4", features = ["esp32c6", "embassy", "esp-radio", "esp-alloc"] }
+esp-println = { version = "0.18", features = ["esp32c6"] }
+esp-storage = { version = "0.10", features = ["esp32c6"] }
+static_cell = "2"
+improv-wifi-embedded = { path = "crates/improv-wifi-embedded", features = ["ble"] }
 
 [[bin]]
 name = "m5weatherrelay"
@@ -47,3 +59,9 @@ bench = false
 [profile.release]
 opt-level = "s"
 debug = 2
+
+[profile.dev.package.esp-radio]
+opt-level = 3
+
+[profile.release.package.esp-radio]
+opt-level = 3

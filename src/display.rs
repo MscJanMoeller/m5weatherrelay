@@ -49,12 +49,20 @@ pub async fn draw_screen<DI: AsyncWriteOnlyDataCommand>(
             .draw(display)
             .unwrap();
     }
-    // Networking is not implemented; this is the disconnected Wi-Fi symbol.
     const WIFI_OFF: [u8; 8] = [
         0b10000001, 0b01011110, 0b00100000, 0b00010100, 0b00001000, 0b00000100, 0b00000110,
         0b00000001,
     ];
-    for (y, row) in WIFI_OFF.iter().enumerate() {
+    const WIFI_ON: [u8; 8] = [
+        0b00000000, 0b01111110, 0b10000001, 0b00111100, 0b01000010, 0b00011000, 0b00000000,
+        0b00011000,
+    ];
+    let wifi = if screen.wifi_connected {
+        &WIFI_ON
+    } else {
+        &WIFI_OFF
+    };
+    for (y, row) in wifi.iter().enumerate() {
         for x in 0..8 {
             if row & (0x80 >> x) != 0 {
                 display.set_pixel(56 + x, y as u32, true);

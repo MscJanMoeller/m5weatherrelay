@@ -5,7 +5,8 @@ planned, not yet implemented.
 
 ## Bring-up
 
-Install Rust, the `riscv32imac-unknown-none-elf` target and `espflash`:
+Install Rust 1.95 or newer, the `riscv32imac-unknown-none-elf` target and
+`espflash`:
 
 ```sh
 rustup target add riscv32imac-unknown-none-elf
@@ -18,15 +19,14 @@ The build requires the sibling checkout `..\sx1262` on the local
 `feature-sx1262-driver-improvements` branch. This branch is not published yet; a path
 dependency is not pinned by `Cargo.lock` and is not portable by itself.
 
-Connect the Unit C6L over USB. The OLED displays the test HMI described below.
+Connect the Unit C6L over USB. The OLED displays the HMI described below.
 The SX1262 listens at 868.350 MHz using 17.2 kbps FSK, 35 kHz deviation,
 117.3 kHz bandwidth, sync `2D D4` and fixed 64-byte packets. The receiver waits
 for the radio to raise DIO1 and then reads the packet, while the HMI runs
-concurrently. Every 10 seconds
-the monitor reports packet count and the DIO1 level; received packets are
-printed in hex with RSSI. Each packet is also passed through the Ecowitt
-decoder: valid WS90 values are printed with scaled-integer units and rejected
-packets include an explicit reason. The decoder has been tested against a
+concurrently. Normal operation does not repeatedly print the receiver heartbeat
+or individual packets. Build with `--features verbose-rf-logs` to log packet
+counts, DIO1, received bytes, RSSI and decoded values. Errors and newly
+discovered devices remain visible without that feature. The decoder has been tested against a
 capture from the separate bring-up project. The user has also reported
 successful WS90 reception and decoding with the Rust firmware on hardware;
 three reported packets are included in the decoder regression tests. The
@@ -68,9 +68,138 @@ sensor; capacity errors are reported in the monitor. Omitted values display
 in [config.rs](src/config.rs) to show fresh values without `?` and replace
 expired values with `--` and `!`. The rain total is the sensor's counter,
 not a rain rate or daily total; `rON`/`rOFF` is its rain-detection bit.
-The connectivity symbol shows disconnected because Wi-Fi and Home Assistant
-are not implemented. Button operation, screen readability and concurrent RF
-reception still require testing on the actual device.
+The user has confirmed that the HMI works on hardware. The connectivity symbol
+now indicates whether Wi-Fi has an IPv4 configuration. The new Wi-Fi and
+setup indicators and their coexistence with RF reception still require hardware
+testing.
+
+### Wi-Fi setup and configuration security
+
+The firmware implements Improv via BLE using a 2.4 GHz open or WPA2-Personal
+network; WPA3 is not supported by the current radio stack. When offline, it
+advertises as `M5WeatherRelay`. Use Home Assistant's **Improv via BLE**
+integration, or another compatible Improv BLE client. Hold the button for
+three seconds to authorize setup; the display shows `SETUP OK` during the
+60-second authorization window and `CONNECT` during the connection attempt.
+A failed attempt allows another try for 60 seconds. A successful connection
+requires DHCP, after which BLE provisioning stops. Holding the button again
+allows credentials to be replaced. If a replacement cannot connect, the relay
+retains and retries the previous working credentials. After an AP or DHCP loss,
+it retries and makes provisioning available again.
+
+For BLE discovery troubleshooting, monitor the serial output without flashing:
+`espflash monitor --port COM3 --non-interactive --no-reset` (adjust the port).
+`BLE: ServiceInitialized`, `HostStarting`, `AdvertisingStarting`, and
+`AdvertisingStarted` show startup progress and state changes;
+`AuthorizationReceived` records the button gesture. `AdvertisingPending` means
+the controller request has not completed for five seconds; `BLE: ... failed`
+reports an error. Advertising-start success means the controller accepted the
+request, not that another device received it. These messages do not contain
+Wi-Fi credentials. The Improv service UUID is
+`00467768-6228-2272-4663-277478268000`. A passive scanner may not display
+the name, which is in the scan response.
+
+Normal firmware disables disconnected-station Wi-Fi power management to
+improve BLE discovery with the current radio driver. This workaround can
+increase power consumption while offline; the underlying cause has not been
+confirmed. The user reported that BLE discovery and a desktop-client test
+worked with the diagnostic build using this setting; the normal build with the
+same setting still needs hardware verification.
+
+Improv also supports identifying the relay (`FIND ME` on the display), device
+information, Wi-Fi scanning, and reading or changing the hostname and device
+name. Identify, device information, device-name reads and scanning do not
+require button authorization. Scans therefore expose nearby network names to
+any BLE client within range. The relay reports the strongest representable
+networks that fit one response and logs truncation; the radio result list is
+limited to 128 access points. A scan runs only when a client sends the Improv
+scan command. Some clients show a manual-entry form and do not request a scan.
+`BLE: ScanRequested` confirms the request; `Wi-Fi: scan SSID ...` logs each
+access point reported by the radio, including duplicates. Hidden and non-UTF-8
+SSIDs are identified without a name. The serial log therefore exposes nearby
+network names; redact them before sharing if needed. Scan logs never include
+Wi-Fi passwords. `BLE: ScanResponse` reports how many eligible networks fit,
+the response size, negotiated ATT MTU and whether result notifications were
+enabled. If notifications are disabled, the result is stored for reading but
+not sent as a notification. A notification being queued does not prove that the
+client received or displayed it. `BLE: ScanResponseTooLarge` means no network
+fits in the negotiated notification size. Some security modes are
+omitted if the radio cannot map them to Improv's authentication types. Scanning
+may include networks this firmware cannot connect to, such as WPA3 networks.
+Changes to names require authorization. Hostnames are limited to 32 bytes and
+are sent to DHCP on the next connection; mDNS is not implemented. Device names
+are limited to 22 UTF-8 bytes and appear in subsequent BLE advertisements;
+the GAP device-name characteristic updates after reboot.
+
+Response notifications must fit the client's negotiated BLE ATT MTU. If a
+device-info or name response does not fit, the relay reports an error instead
+of sending a truncated packet. A scan is shortened to fit; if no network fits,
+it reports an error. Clients with the minimum 23-byte MTU may therefore be
+unable to use some commands.
+
+**Without hardware flash encryption, credentials are RAM-only.** The display
+shows `RAM ONLY` while connected, and they must be provisioned again after a
+restart. The firmware never enables flash encryption, burns eFuses, or writes
+the credentials to unencrypted flash. On a device already configured for flash
+encryption, credentials are saved in the encrypted `settings` partition only
+after a successful connection; two versioned, checksummed slots retain the
+previous record through an interrupted update. The format is a foundation for
+additional settings, not a filesystem. An invalid partition or a storage
+failure is logged and shown as `CFG ERROR`; provisioning reports an error
+rather than claiming persistence. Credentials can remain in RAM for the
+current session. A corrupt store is not automatically erased.
+
+The non-secret hostname and device name are stored separately in a **plaintext**
+`names` partition, even when flash encryption is unavailable. This partition
+never stores Wi-Fi credentials. Names use two checksummed slots; a missing,
+invalid or corrupt store is logged, and a name change fails rather than
+pretending it was saved.
+
+**Provisioning traffic is not encrypted or authenticated.** Physical button
+authorization limits when credentials can be submitted, but does not prevent
+nearby observers from capturing them or another nearby client from using the
+window. Only provision in a trusted environment. Disable verbose logs in the
+provisioning client: some clients can log submitted credentials. Application
+buffers are cleared on a best-effort basis, but radio/driver copies may remain
+in memory. Flash encryption protects data at rest, not against all physical
+access or tampering; checksums are not authentication. Secure boot and a
+device-appropriate production eFuse and key-management process are separate
+requirements. Review Espressif's security documentation before making
+irreversible changes.
+
+The custom [partition table](partitions.csv) reserves `0x9000..0xafff` for
+encrypted credentials and `0xb000..0xcfff` for plaintext names. Existing
+devices need the updated partition table to persist names. Changing partition
+layouts can overwrite existing data. The normal
+`cargo run` flashing command is for an unprotected development device; do not
+use it on a flash-encrypted or secure-boot device without a separately verified,
+compatible encrypted/signed flashing procedure. We have not validated such a
+procedure. The encrypted storage backend uses the published `esp-storage`
+crate; migrate to `esp_hal::flash` encrypted-partition APIs when a suitable
+version is published and verified.
+
+Improv does not provide the ESPHome Native API, mDNS or Home Assistant
+entities; these are still future work. Full credential transfer, recovery,
+encrypted persistence, and RF/HMI/Wi-Fi/BLE coexistence have not yet been
+validated on hardware.
+
+The workspace crate [improv-wifi-embedded](crates/improv-wifi-embedded)
+contains the `no_std` RPC parser, response encoder, and
+authorization state machine. `parse_wifi_settings` and `encode_rpc_response`
+can be used independently of the state machine and BLE. It implements the
+BLE Wi-Fi settings, identify, device info, scan, hostname and device-name
+commands. The serial transport and its Get Network State command are not
+implemented. Its optional `ble` feature
+adds the `trouble-host` GATT service and advertisement; the core has no
+Bluetooth dependency. The application supplies the BLE controller, device
+identity, authorization events, Wi-Fi results, names, scanning and status handling through
+the crate's `ble::Handler` interface. Wi-Fi connection and configuration
+storage remain application responsibilities. The BLE service still does not
+enable pairing or link encryption.
+
+The ESP radio stack uses precompiled Espressif wireless libraries, including
+source-unavailable object code. Review the licenses and distribution terms of
+the resolved dependencies before distributing firmware.
 
 The default is the hardware-tested 868.350 MHz profile. To select a different
 firmware-derived carrier, build with exactly one feature:

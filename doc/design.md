@@ -3,14 +3,17 @@
 Rust-based firmware for the M5Stack Unit C6L (ESP32-C6). The user has reported
 successful WS90 reception and decoding with the firmware on hardware; the
 reported log did not specify the regional profile or independently verify
-measurement accuracy. Exposing measurements to Home Assistant is planned; the
-ESPHome Native API, networking and provisioning are not implemented yet.
+measurement accuracy. The user has also confirmed the HMI works on hardware.
+Wi-Fi and Improv BLE provisioning are implemented but not yet validated on
+hardware. Exposing measurements to Home Assistant is planned; the ESPHome
+Native API is not implemented yet.
 
 ## Architecture and planned integrations
 - Hardware: M5Stack Unit C6L, ESP32-C6, onboard SX1262 radio, OLED, RGB LED and buzzer. Consider both the 433 MHz and 868/915 MHz radio variants; select a sensor profile compatible with the board's RF matching and antenna.
 - Runtime: Embassy async executor and synchronization.
 - HAL: `esp-hal`.
-- Planned wireless: `esp-radio` for Wi-Fi and BLE; isolate and document vendor blobs.
+- Wireless: `esp-radio` for Wi-Fi/BLE coexistence. Its Espressif wireless
+  libraries include source-unavailable precompiled object code.
 - Radio: SX1262 via SPI for receiving Ecowitt RF transmissions.
 - SX1262 driver: reuse a local `sx1262` feature branch; upstream fixes and pin
   a published revision before sharing builds.
@@ -18,11 +21,12 @@ ESPHome Native API, networking and provisioning are not implemented yet.
 - RF protocol: Pure Rust vendor-specific packet parsing, validation, checksum handling and measurement decoding, initially WS90.
 - Packet parsing: Dedicated bit-level parsing for Ecowitt RF packets.
 - Planned Home Assistant integration: implement the ESPHome Native API directly in Rust. No MQTT broker and no custom Home Assistant integration.
-- Planned TCP networking: Embassy-compatible networking stack for the ESPHome API server.
+- Networking: Embassy DHCP/IPv4; the ESPHome API TCP server is planned.
 - Planned Protocol Buffers: "prost" for ESPHome Native API message encoding and decoding.
 - Planned encryption: Noise protocol implementation compatible with ESPHome Native API.
 - Planned network discovery: mDNS/DNS-SD advertisement compatible with Home Assistant's built-in ESPHome integration.
-- Planned provisioning: Improv BLE for Wi-Fi credential provisioning.
+- Provisioning: Improv BLE with a physical authorization window. This does not
+  provide ESPHome entities and its BLE credential transfer is not encrypted.
 
 
 ### Software design
@@ -36,14 +40,29 @@ Current components:
 - "hardware" — Unit C6L I/O expander and RF board configuration.
 - "display" — OLED rotation and HMI rendering.
 - "hmi" — volatile sensor snapshots, screen selection and button handling.
-- "main" — board GPIO and SPI setup, radio reception and logging.
+- "improv-wifi-embedded" — a `no_std` Improv RPC parser and state
+  machine, with an optional `trouble-host` BLE advertisement and GATT service.
+- "improv_ble" — application adapter for authorization, Wi-Fi results and HMI
+  status; ESP-specific controller initialization remains in the firmware.
+- "network" — Wi-Fi connection management, scanning, DHCP and name updates.
+- "settings" / "name_settings" / "flash_settings" — separate two-slot records:
+  credentials require encrypted flash, whereas non-secret names are plaintext.
+- "main" — board initialization, radio reception and concurrent task wiring.
 
 Planned components:
 - "sensors" — measurement state and sensor abstractions.
-- "network" — Wi-Fi, TCP and mDNS.
+- "network" — extend the current Wi-Fi stack with TCP and mDNS.
 - "esphome_api" — TCP framing, Protocol Buffers, Noise handshake, entity
   registration and state updates.
-- "provisioning" — Improv BLE.
+
+The Wi-Fi and BLE stacks run alongside RF reception and the HMI rather than
+replacing them with a global device mode. Settings use a dedicated encrypted
+partition when hardware flash encryption is already enabled; otherwise Wi-Fi
+credentials remain volatile. The record's CRC detects accidental corruption,
+not tampering, and the two slots retain a prior valid record across an
+interrupted update. See the [security and setup notes](../README.md#wi-fi-setup-and-configuration-security)
+for provisioning risks, flashing limitations and the hardware validation still
+required.
 
 Keep radio reception, Ecowitt decoding, sensor state, networking and the ESPHome API independently testable.
 
@@ -133,7 +152,8 @@ The receive, dispatch and WS90 decoding path and HMI-local sensor snapshots are
 implemented; a shared sensor state service and the Home Assistant integration
 remain planned.
 
-Wi-Fi provisioning via Improv BLE; discovery via mDNS/DNS-SD.
+Wi-Fi provisioning uses Improv BLE; network discovery via mDNS/DNS-SD remains
+planned.
 
 ### HMI test implementation
 
@@ -141,9 +161,9 @@ The Unit C6L has a 64 × 48 pixel monochrome OLED. The firmware maintains
 volatile HMI snapshots and polls the active-low user button on P0 of the
 PI4IOE5V6408 I/O expander. The pin and polarity follow the
 [board pin map](https://docs.m5stack.com/en/unit/Unit_C6L) and M5Unified's
-Unit C6L button handling. Screen rendering, button handling and concurrent
-radio reception have not yet been validated on hardware. Wi-Fi and the Home
-Assistant API are not implemented.
+Unit C6L button handling. The user reports that the HMI works on hardware;
+the new connectivity indicators and RF/Wi-Fi/BLE coexistence still need
+hardware validation. The Home Assistant API is not implemented.
 
 #### Screen layout and measurements
 
@@ -234,8 +254,9 @@ home; do not infer missing measurements or rain resets.
 
 #### Connectivity and button
 
-The implementation displays one slashed Wi-Fi symbol because networking is
-not yet implemented. Future connectivity support can use one status position:
+The implementation displays a Wi-Fi symbol or a slashed symbol according to
+the current IPv4 configuration. Future connectivity support can use the same
+status position:
 
 | Symbol | Meaning |
 |---|---|
@@ -253,17 +274,17 @@ must be checked before use.
 Poll the button every 20 ms and debounce it for 30 ms. A debounced press shorter than
 800 ms advances once, wrapping from the last screen to home. Holding it for
 800 ms returns immediately to home; releasing that long press must not also
-advance a screen. A long press on home stays on home. Navigation must not
-block radio reception. If discovered capabilities change, preserve the
+advance a screen. Continuing to hold for three seconds also authorizes Improv
+setup; the title indicates authorization and connection progress. A long press
+on home stays on home. Navigation must not block radio reception. If discovered capabilities change, preserve the
 currently shown semantic page where possible; otherwise return to home.
 
 #### Validation
 
 Host tests cover layout, row packing, formatting and overflow, multiple
 devices, an unconfigured or absent home sensor, unavailable and expired
-values, capacity, button timing, and display and expander errors. Confirm on
-hardware that the screen is readable, the button operates as expected, and
-display updates and button handling do not interfere with RF reception.
+values, capacity, button timing, and display and expander errors. Confirm the
+new setup gesture, status messages and coexistence behavior on hardware.
 Future connectivity support must test all states without treating an
 unverified API client as Home Assistant.
 
