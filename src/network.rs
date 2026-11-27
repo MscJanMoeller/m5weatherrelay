@@ -18,16 +18,15 @@ use improv_wifi_embedded::{
     Credentials, RpcError,
     ble::{Network, Networks},
 };
-use m5weatherrelay::{
-    name_settings::{self, Names},
-    settings,
+use m5weatherrelay::settings::{
+    esp32c6::{self, SettingsStorage},
+    names::{self, Names},
 };
-
-use crate::flash_settings::FlashSlots;
 
 pub static WIFI_CONNECTED: AtomicBool = AtomicBool::new(false);
 pub static STORAGE_STATUS: AtomicU8 = AtomicU8::new(0);
 pub static SETUP_STATUS: AtomicU8 = AtomicU8::new(0);
+pub static RESET_STATUS: AtomicU8 = AtomicU8::new(0);
 pub static SETUP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static CREDENTIALS: Channel<CriticalSectionRawMutex, Credentials, 1> = Channel::new();
 pub static OUTCOME: Signal<CriticalSectionRawMutex, Outcome> = Signal::new();
@@ -42,15 +41,16 @@ static NAMES: Mutex<CriticalSectionRawMutex, RefCell<Option<Names>>> =
 pub enum Control {
     Scan,
     SetNames(Names),
+    ResetSecureStorage,
 }
 
 pub fn names() -> Names {
     NAMES.lock(|names| names.borrow().as_ref().expect("names initialized").clone())
 }
 
-pub fn initialize_names(storage: &mut Option<FlashSlots>) {
-    let names = match storage.as_mut().and_then(FlashSlots::names) {
-        Some(mut slots) => match name_settings::load(&mut slots) {
+pub fn initialize_names(storage: &mut Option<SettingsStorage>) {
+    let names = match storage.as_mut().and_then(SettingsStorage::names) {
+        Some(mut slots) => match names::load(&mut slots) {
             Ok(Some(loaded)) => {
                 if loaded.recovered_corrupt_slot {
                     esp_println::println!("Settings: recovered the previous valid names");
@@ -81,21 +81,17 @@ pub enum Outcome {
 pub async fn run(
     mut controller: WifiController<'static>,
     stack: Stack<'static>,
-    mut storage: Option<FlashSlots>,
-    storage_failed: bool,
+    mut storage: Option<SettingsStorage>,
+    mut storage_failed: bool,
 ) {
     let mut previous = match storage.as_mut() {
         Some(storage) if storage.wifi_available() => {
             STORAGE_STATUS.store(1, Ordering::Relaxed);
-            match settings::load(storage) {
-                Ok(Some(loaded)) => {
-                    if loaded.recovered_corrupt_slot {
-                        esp_println::println!("Settings: recovered the previous valid record");
-                    }
-                    Some(loaded.wifi)
-                }
+            match storage.load_wifi().await {
+                Ok(Some(credentials)) => Some(credentials),
                 Ok(None) => None,
                 Err(error) => {
+                    storage_failed = true;
                     STORAGE_STATUS.store(2, Ordering::Relaxed);
                     esp_println::println!(
                         "Settings: cannot load encrypted configuration: {:?}",
@@ -106,14 +102,9 @@ pub async fn run(
             }
         }
         _ => {
-            if storage_failed {
-                STORAGE_STATUS.store(2, Ordering::Relaxed);
-                esp_println::println!("Settings: encrypted storage is unavailable");
-            } else {
-                esp_println::println!(
-                    "Settings: flash encryption disabled; Wi-Fi credentials are RAM-only"
-                );
-            }
+            storage_failed = true;
+            STORAGE_STATUS.store(2, Ordering::Relaxed);
+            esp_println::println!("Settings: encrypted storage is unavailable");
             None
         }
     };
@@ -164,13 +155,14 @@ pub async fn run(
             WIFI_CONNECTED.store(true, Ordering::Relaxed);
             if submitted {
                 let saved = match storage.as_mut() {
-                    Some(storage) if storage.wifi_available() => {
-                        match settings::save(storage, &current) {
+                    Some(storage) if !storage_failed && storage.wifi_available() => {
+                        match storage.save_wifi(&current).await {
                             Ok(()) => {
                                 STORAGE_STATUS.store(1, Ordering::Relaxed);
                                 true
                             }
                             Err(error) => {
+                                storage_failed = true;
                                 STORAGE_STATUS.store(2, Ordering::Relaxed);
                                 esp_println::println!(
                                     "Settings: failed to save encrypted configuration: {:?}",
@@ -184,7 +176,7 @@ pub async fn run(
                         esp_println::println!(
                             "Settings: connected, but credentials will be lost on reboot"
                         );
-                        !storage_failed
+                        false
                     }
                 };
                 OUTCOME.signal(if saved {
@@ -262,7 +254,7 @@ pub async fn run(
 async fn handle_control(
     control: Control,
     controller: &mut WifiController<'static>,
-    storage: &mut Option<FlashSlots>,
+    storage: &mut Option<SettingsStorage>,
 ) {
     match control {
         Control::Scan => {
@@ -381,8 +373,8 @@ async fn handle_control(
             }
         }
         Control::SetNames(names) => {
-            let result = match storage.as_mut().and_then(FlashSlots::names) {
-                Some(mut slots) => match name_settings::save(&mut slots, &names) {
+            let result = match storage.as_mut().and_then(SettingsStorage::names) {
+                Some(mut slots) => match names::save(&mut slots, &names) {
                     Ok(()) => {
                         NAMES.lock(|shared| *shared.borrow_mut() = Some(names));
                         Ok(())
@@ -398,6 +390,25 @@ async fn handle_control(
                 }
             };
             NAME_OUTCOME.signal(result);
+        }
+        Control::ResetSecureStorage => {
+            let result = match storage.as_mut() {
+                Some(storage) => storage.reset_wifi_storage().await,
+                None => Err(esp32c6::Error::Unavailable),
+            };
+            match result {
+                Ok(()) => {
+                    esp_println::println!("Settings: secure storage reset; rebooting");
+                    RESET_STATUS.store(3, Ordering::Relaxed);
+                    Timer::after(Duration::from_secs(2)).await;
+                    esp_hal::system::software_reset();
+                }
+                Err(error) => {
+                    RESET_STATUS.store(2, Ordering::Relaxed);
+                    STORAGE_STATUS.store(2, Ordering::Relaxed);
+                    esp_println::println!("Settings: secure storage reset failed: {:?}", error);
+                }
+            }
         }
     }
 }

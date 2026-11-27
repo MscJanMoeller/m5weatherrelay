@@ -7,10 +7,12 @@ license = "MIT"
 publish = false
 
 [workspace]
-members = ["crates/rf-receiver", "crates/rf-sensor", "crates/rf-ecowitt", "crates/improv-wifi-embedded"]
+members = ["crates/rf-receiver", "crates/rf-sensor", "crates/rf-ecowitt", "crates/improv-wifi-embedded", "crates/sequential-storage-secure", "crates/esp32-efuse-keys"]
 resolver = "3"
 
 [features]
+efuse-diagnostics = []
+efuse-hmac-test = ["efuse-diagnostics", "dep:sha2"]
 verbose-rf-logs = []
 ws90-433 = []
 ws90-915 = []
@@ -20,6 +22,7 @@ ws90-920 = []
 display-interface = "0.5"
 crc = "3"
 embedded-hal = "1"
+embedded-storage-async = "0.4"
 embedded-graphics = "0.8"
 embassy-futures = "0.1"
 heapless = "0.9"
@@ -29,6 +32,7 @@ rf-ecowitt = { path = "crates/rf-ecowitt" }
 rf-receiver = { path = "crates/rf-receiver" }
 rf-sensor = { path = "crates/rf-sensor" }
 serde = { version = "1", default-features = false, features = ["derive"] }
+sequential-storage-secure = { path = "crates/sequential-storage-secure" }
 ssd1306 = { version = "0.10", features = ["async"] }
 zeroize = { version = "1", default-features = false }
 
@@ -46,7 +50,9 @@ esp-hal = { version = "~1.2.0", features = ["esp32c6", "unstable"] }
 esp-radio = { version = "=1.0.0-beta.1", features = ["esp32c6", "wifi", "ble", "coex", "unstable"] }
 esp-rtos = { version = "0.4", features = ["esp32c6", "embassy", "esp-radio", "esp-alloc"] }
 esp-println = { version = "0.18", features = ["esp32c6"] }
-esp-storage = { version = "0.10", features = ["esp32c6"] }
+esp-storage = { version = "0.10", features = ["esp32c6", "embedded-storage"] }
+esp32-efuse-keys = { path = "crates/esp32-efuse-keys", features = ["esp32c6"] }
+sha2 = { version = "0.11", default-features = false, optional = true }
 static_cell = "2"
 improv-wifi-embedded = { path = "crates/improv-wifi-embedded", features = ["ble"] }
 

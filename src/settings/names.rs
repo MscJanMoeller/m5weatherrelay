@@ -3,14 +3,32 @@
 use crc::{CRC_32_ISO_HDLC, Crc};
 use heapless::String;
 
-use crate::settings::{Error, PartitionError, PartitionInfo, RECORD_SIZE, Slots};
+use super::{PartitionError, PartitionInfo};
 
 pub const HOSTNAME_CAPACITY: usize = 32;
 pub const DEVICE_NAME_CAPACITY: usize = 22;
+pub const RECORD_SIZE: usize = 512;
 const MAGIC: [u8; 4] = *b"MWN1";
 const VERSION: u8 = 1;
 const HEADER_SIZE: usize = 19;
 const CHECKSUM: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
+
+pub trait Slots {
+    type Error;
+
+    /// Returns false only when the entire physical slot is erased.
+    fn read(&mut self, slot: usize, record: &mut [u8; RECORD_SIZE]) -> Result<bool, Self::Error>;
+    fn write(&mut self, slot: usize, record: &[u8; RECORD_SIZE]) -> Result<(), Self::Error>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error<E> {
+    Backend(E),
+    Corrupt,
+    ConflictingRecords,
+    GenerationExhausted,
+    VerificationFailed,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Names {

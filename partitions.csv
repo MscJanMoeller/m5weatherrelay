@@ -1,4 +1,5 @@
 # Name,   Type, SubType, Offset,   Size,     Flags
-settings, data, undefined, 0x9000, 0x2000,   encrypted
+credentials, data, undefined, 0x9000, 0x2000,
 names,    data, undefined, 0xb000, 0x2000,
+keymeta,  data, undefined, 0xd000, 0x2000,
 factory,  app,  factory,  0x10000,  0x3f0000,

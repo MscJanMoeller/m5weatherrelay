@@ -1,4 +1,5 @@
 {
+    "rust-analyzer.cargo.features": ["esp32-efuse-keys/esp32c6"],
     "rust-analyzer.cfg.setTest": false,
     "rust-analyzer.check.allTargets": false
 }

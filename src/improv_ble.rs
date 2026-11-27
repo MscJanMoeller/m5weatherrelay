@@ -8,7 +8,7 @@ use improv_wifi_embedded::{
         appearance,
     },
 };
-use m5weatherrelay::name_settings::{NameError, Names};
+use m5weatherrelay::settings::names::{NameError, Names};
 
 use crate::network::{
     self, CONTROL, CREDENTIALS, Control, IDENTIFY, NAME_OUTCOME, OUTCOME, Outcome, SCAN_OUTCOME,

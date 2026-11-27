@@ -1,9 +1,12 @@
 #![no_std]
 #![no_main]
 
-mod flash_settings;
+#[cfg(feature = "efuse-hmac-test")]
+#[path = "../crates/esp32-efuse-keys/examples/support/hmac_test.rs"]
+mod efuse_hmac_test;
 mod improv_ble;
 mod network;
+mod reset_led;
 
 use core::sync::atomic::Ordering;
 use display_interface_spi::SPIInterface;
@@ -32,7 +35,9 @@ use m5weatherrelay::{
     hardware::{RADIO_BOARD, button_pressed, init_io_expander, set_radio_front_end},
     hmi::{Button, ButtonEvent, Hmi, Update},
     sensor_registry,
+    settings::esp32c6::SettingsStorage,
 };
+use reset_led::{Pattern as ResetLedPattern, ResetLed};
 use rf_receiver::{
     Sx1262,
     sx1262::{Error as RadioError, IRQ_ERRORS, IRQ_RX_DONE},
@@ -43,6 +48,65 @@ use static_cell::StaticCell;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
+#[cfg(feature = "efuse-diagnostics")]
+fn log_efuse_diagnostics(mut hmac: esp_hal::peripherals::HMAC<'_>) {
+    for key_id in esp32_efuse_keys::key_ids() {
+        match esp32_efuse_keys::inspect(key_id) {
+            Ok(info) => {
+                esp_println::println!(
+                    "eFuse: HMAC slot {}: {:?}",
+                    key_id.as_u8(),
+                    info.availability()
+                );
+                if info.availability()
+                    == esp32_efuse_keys::KeyBlockAvailability::ProvisioningCandidate
+                {
+                    match esp32_efuse_keys::HmacKey::new(hmac.reborrow(), key_id) {
+                        Err(esp32_efuse_keys::Error::KeyBlockUnavailable {
+                            key_id: rejected,
+                            availability,
+                        }) if rejected == key_id && availability == info.availability() => {
+                            esp_println::println!(
+                                "eFuse: HMAC slot {} open rejection: PASS",
+                                key_id.as_u8()
+                            );
+                        }
+                        Err(error) => esp_println::println!(
+                            "eFuse: HMAC slot {} open rejection: FAIL ({:?})",
+                            key_id.as_u8(),
+                            error
+                        ),
+                        Ok(_) => esp_println::println!(
+                            "eFuse: HMAC slot {} open rejection: FAIL (accepted)",
+                            key_id.as_u8()
+                        ),
+                    }
+                } else {
+                    esp_println::println!(
+                        "eFuse: HMAC slot {} open rejection: SKIP (not a candidate)",
+                        key_id.as_u8()
+                    );
+                }
+            }
+            Err(error) => {
+                esp_println::println!(
+                    "eFuse: HMAC slot {} inspection failed: {:?}; open test skipped",
+                    key_id.as_u8(),
+                    error
+                )
+            }
+        }
+    }
+
+    match esp32_efuse_keys::recommend_key_block() {
+        Ok(recommendation) => esp_println::println!("eFuse: recommendation: {:?}", recommendation),
+        Err(error) => esp_println::println!("eFuse: recommendation failed: {:?}", error),
+    }
+
+    #[cfg(feature = "efuse-hmac-test")]
+    efuse_hmac_test::run(hmac.reborrow(), None);
+}
+
 #[esp_rtos::main]
 async fn main(_spawner: Spawner) {
     let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
@@ -52,11 +116,26 @@ async fn main(_spawner: Spawner) {
     esp_println::println!("M5WeatherRelay: starting");
     esp_println::println!("Hold the button for 3 seconds to authorize Wi-Fi setup");
 
-    let (mut storage, storage_failed) = match flash_settings::FlashSlots::new(p.FLASH) {
-        Ok(storage) => (storage, false),
+    let mut reset_led = match ResetLed::new(p.RMT, p.GPIO2) {
+        Ok(led) => Some(led),
+        Err(error) => {
+            esp_println::println!("Settings: reset LED unavailable: {:?}", error);
+            None
+        }
+    };
+    let hmac = p.HMAC;
+    #[cfg(feature = "efuse-diagnostics")]
+    let hmac = {
+        let mut hmac = hmac;
+        log_efuse_diagnostics(hmac.reborrow());
+        hmac
+    };
+
+    let mut storage = match SettingsStorage::new(p.FLASH, hmac).await {
+        Ok(storage) => Some(storage),
         Err(error) => {
             esp_println::println!("Settings: flash storage initialization failed: {:?}", error);
-            (None, esp_storage::flash_encryption())
+            None
         }
     };
     network::initialize_names(&mut storage);
@@ -64,6 +143,12 @@ async fn main(_spawner: Spawner) {
     let config = esp_radio::wifi::ControllerConfig::default().with_sta_disconnected_pm(false);
     let wifi =
         esp_radio::wifi::WifiController::new(p.WIFI, config).expect("Wi-Fi initialization failed");
+    if let Some(storage) = storage.as_mut() {
+        storage.initialize_entropy();
+    }
+    let storage_failed = storage
+        .as_ref()
+        .is_none_or(|storage| !storage.wifi_available());
     let bluetooth = esp_radio::ble::controller::BleConnector::new(p.BT, Default::default())
         .expect("BLE initialization failed");
     let bluetooth = ExternalController::new(bluetooth);
@@ -97,8 +182,6 @@ async fn main(_spawner: Spawner) {
     let radio_irq = Input::new(p.GPIO7, InputConfig::default());
     let radio_busy = Input::new(p.GPIO19, InputConfig::default());
     let _buzzer = Output::new(p.GPIO11, Level::Low, OutputConfig::default());
-    let _rgb_data = Output::new(p.GPIO2, Level::Low, OutputConfig::default());
-
     let spi = Spi::new(p.SPI2, SpiConfig::default())
         .expect("SPI configuration failed")
         .with_sck(p.GPIO20)
@@ -284,34 +367,111 @@ async fn main(_spawner: Spawner) {
                 identify_until = now.saturating_add(5_000);
             }
             let pressed = button_pressed(&mut i2c).expect("HMI button read failed");
-            let event = button.update(pressed, now);
+            let event = match network::RESET_STATUS.load(Ordering::Relaxed) {
+                1 | 3 => None,
+                _ => button.update(pressed, now),
+            };
             let screen = {
                 let mut hmi = hmi.lock().await;
                 match event {
                     Some(ButtonEvent::Short) => hmi.next(),
                     Some(ButtonEvent::Long) => hmi.home(),
                     Some(ButtonEvent::Setup) => network::SETUP.signal(()),
+                    Some(ButtonEvent::ResetRequested) => {
+                        network::RESET_STATUS.store(0, Ordering::Relaxed);
+                        esp_println::println!("Settings: release and hold to confirm reset");
+                    }
+                    Some(ButtonEvent::ResetConfirmed) => {
+                        let led_ready = match reset_led.as_mut() {
+                            Some(led) => match led.set(ResetLedPattern::Resetting) {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    esp_println::println!(
+                                        "Settings: cannot start reset LED: {:?}",
+                                        error
+                                    );
+                                    reset_led = None;
+                                    false
+                                }
+                            },
+                            None => false,
+                        };
+                        if !led_ready {
+                            network::RESET_STATUS.store(2, Ordering::Relaxed);
+                            esp_println::println!("Settings: reset blocked; LED unavailable");
+                        } else {
+                            network::RESET_STATUS.store(1, Ordering::Relaxed);
+                            if network::CONTROL
+                                .try_send(network::Control::ResetSecureStorage)
+                                .is_err()
+                            {
+                                network::RESET_STATUS.store(2, Ordering::Relaxed);
+                                esp_println::println!(
+                                    "Settings: reset failed; control queue is busy"
+                                );
+                            }
+                        }
+                    }
                     None => {}
+                }
+                let reset_status = network::RESET_STATUS.load(Ordering::Relaxed);
+                let pattern = match reset_status {
+                    1 => ResetLedPattern::Resetting,
+                    2 => ResetLedPattern::Failed,
+                    3 => ResetLedPattern::Success,
+                    _ if button.reset_pending() => ResetLedPattern::AwaitingConfirmation,
+                    _ => ResetLedPattern::Off,
+                };
+                if let Some(led) = reset_led.as_mut() {
+                    if let Err(error) = led.set(pattern) {
+                        esp_println::println!("Settings: reset LED failed: {:?}", error);
+                        reset_led = None;
+                    }
                 }
                 let mut screen = hmi.screen(now);
                 screen.wifi_connected = network::WIFI_CONNECTED.load(Ordering::Relaxed);
-                let status = if now < identify_until {
+                let status = if reset_status == 1 {
+                    Some("RESETTING")
+                } else if reset_status == 3 {
+                    Some("RESET OK")
+                } else if reset_led.is_none() {
+                    Some("LED ERROR")
+                } else if reset_status == 2 {
+                    Some("RST FAILED")
+                } else if now < identify_until {
                     Some("FIND ME")
                 } else {
                     match network::SETUP_STATUS.load(Ordering::Relaxed) {
                         1 => Some("SETUP OK"),
                         2 => Some("CONNECT"),
+                        _ if network::STORAGE_STATUS.load(Ordering::Relaxed) == 2 => {
+                            Some("CFG ERROR")
+                        }
                         _ if screen.wifi_connected => {
                             match network::STORAGE_STATUS.load(Ordering::Relaxed) {
                                 0 => Some("RAM ONLY"),
-                                2 => Some("CFG ERROR"),
                                 _ => None,
                             }
                         }
                         _ => None,
                     }
                 };
-                if let Some(status) = status {
+                if button.reset_pending() && reset_led.is_none() {
+                    screen.home_temperature = None;
+                    for line in &mut screen.lines {
+                        line.clear();
+                    }
+                    screen.lines[0].push_str("LED ERROR").expect("status fits");
+                    screen.lines[1].push_str("RESET OFF").expect("status fits");
+                } else if button.reset_pending() {
+                    screen.home_temperature = None;
+                    for line in &mut screen.lines {
+                        line.clear();
+                    }
+                    screen.lines[0].push_str("RESET WIFI").expect("status fits");
+                    screen.lines[1].push_str("RELEASE").expect("status fits");
+                    screen.lines[2].push_str("HOLD 3 SEC").expect("status fits");
+                } else if let Some(status) = status {
                     screen.lines[0].clear();
                     screen.lines[0].push_str(status).expect("status fits");
                 }

@@ -45,8 +45,8 @@ Current components:
 - "improv_ble" — application adapter for authorization, Wi-Fi results and HMI
   status; ESP-specific controller initialization remains in the firmware.
 - "network" — Wi-Fi connection management, scanning, DHCP and name updates.
-- "settings" / "name_settings" / "flash_settings" — separate two-slot records:
-  credentials require encrypted flash, whereas non-secret names are plaintext.
+- "settings" — host-testable credential and two-slot plaintext name storage,
+  with an ESP32-C6 adapter for flash, HMAC and entropy.
 - "main" — board initialization, radio reception and concurrent task wiring.
 
 Planned components:
@@ -56,11 +56,11 @@ Planned components:
   registration and state updates.
 
 The Wi-Fi and BLE stacks run alongside RF reception and the HMI rather than
-replacing them with a global device mode. Settings use a dedicated encrypted
-partition when hardware flash encryption is already enabled; otherwise Wi-Fi
-credentials remain volatile. The record's CRC detects accidental corruption,
-not tampering, and the two slots retain a prior valid record across an
-interrupted update. See the [security and setup notes](../README.md#wi-fi-setup-and-configuration-security)
+replacing them with a global device mode. Wi-Fi credentials use authenticated
+encryption with a key derived from a pinned, externally provisioned eFuse key.
+Hardware flash encryption is not required. A missing key or storage error
+prevents persistence; recovery and rollback limitations still apply.
+See the [security and setup notes](../README.md#wi-fi-setup-and-configuration-security)
 for provisioning risks, flashing limitations and the hardware validation still
 required.
 
@@ -276,7 +276,15 @@ Poll the button every 20 ms and debounce it for 30 ms. A debounced press shorter
 800 ms returns immediately to home; releasing that long press must not also
 advance a screen. Continuing to hold for three seconds also authorizes Improv
 setup; the title indicates authorization and connection progress. A long press
-on home stays on home. Navigation must not block radio reception. If discovered capabilities change, preserve the
+on home stays on home. A ten-second hold followed by release and a three-second
+hold within ten seconds confirms a credential-store reset. The RGB LED blinks
+yellow while awaiting confirmation and red while reset is queued or running;
+success is green briefly before reboot and failure is red. Hardware RMT
+continues the blink during blocking flash erasure. If the driver cannot start
+the reset indication, the reset is blocked and the display reports an error.
+LED and reset behavior still require hardware validation.
+
+Navigation must not block radio reception. If discovered capabilities change, preserve the
 currently shown semantic page where possible; otherwise return to home.
 
 #### Validation

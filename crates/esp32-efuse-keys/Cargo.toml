@@ -1,0 +1,30 @@
+[package]
+name = "esp32-efuse-keys"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+esp32c6 = ["dep:esp-hal", "esp-hal/esp32c6", "dep:nb", "dep:zeroize"]
+
+[target.'cfg(any(target_arch = "riscv32", target_arch = "xtensa"))'.dependencies]
+esp-hal = { version = "~1.2.0", features = ["unstable"], optional = true }
+nb = { version = "1", optional = true }
+zeroize = { version = "1", default-features = false, optional = true }
+
+[target.'cfg(target_arch = "riscv32")'.dev-dependencies]
+esp-backtrace = { version = "0.20", features = ["esp32c6", "panic-handler", "println"] }
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32c6"] }
+esp-println = { version = "0.18", features = ["esp32c6"] }
+sha2 = { version = "0.11", default-features = false }
+
+[[example]]
+name = "hmac-diagnostic"
+required-features = ["esp32c6"]
+
+[[example]]
+name = "hmac-watchdog"
+required-features = ["esp32c6"]

@@ -10,6 +10,9 @@ const ROWS_PER_PAGE: usize = 5;
 const DEBOUNCE_MS: u64 = 30;
 const LONG_PRESS_MS: u64 = 800;
 const SETUP_PRESS_MS: u64 = 3_000;
+const RESET_REQUEST_MS: u64 = 10_000;
+const RESET_CONFIRM_MS: u64 = 3_000;
+const RESET_CONFIRM_WINDOW_MS: u64 = 10_000;
 
 const GROUPS: [&[Kind]; 4] = [
     &[Kind::Temperature, Kind::Humidity],
@@ -337,6 +340,8 @@ pub enum ButtonEvent {
     Short,
     Long,
     Setup,
+    ResetRequested,
+    ResetConfirmed,
 }
 
 pub struct Button {
@@ -346,6 +351,9 @@ pub struct Button {
     pressed_at: u64,
     long_fired: bool,
     setup_fired: bool,
+    reset_fired: bool,
+    reset_deadline: Option<u64>,
+    reset_released: bool,
 }
 
 impl Button {
@@ -357,7 +365,14 @@ impl Button {
             pressed_at: 0,
             long_fired: false,
             setup_fired: false,
+            reset_fired: false,
+            reset_deadline: None,
+            reset_released: false,
         }
+    }
+
+    pub fn reset_pending(&self) -> bool {
+        self.reset_deadline.is_some()
     }
 
     pub fn update(&mut self, pressed: bool, now_ms: u64) -> Option<ButtonEvent> {
@@ -365,12 +380,25 @@ impl Button {
             self.raw = pressed;
             self.changed_at = now_ms;
         }
+        if self
+            .reset_deadline
+            .is_some_and(|deadline| now_ms >= deadline)
+        {
+            self.reset_deadline = None;
+            self.reset_released = false;
+            self.long_fired = true;
+            self.setup_fired = true;
+            self.reset_fired = true;
+        }
         if self.raw != self.stable && now_ms.saturating_sub(self.changed_at) >= DEBOUNCE_MS {
             self.stable = self.raw;
             if self.stable {
                 self.pressed_at = self.changed_at;
                 self.long_fired = false;
                 self.setup_fired = false;
+                self.reset_fired = false;
+            } else if self.reset_deadline.is_some() {
+                self.reset_released = true;
             } else if !self.long_fired {
                 return Some(
                     if self.changed_at.saturating_sub(self.pressed_at) >= LONG_PRESS_MS {
@@ -380,6 +408,21 @@ impl Button {
                     },
                 );
             }
+        }
+        if self.reset_deadline.is_some() {
+            if self.reset_released
+                && self.stable
+                && self.raw
+                && now_ms.saturating_sub(self.pressed_at) >= RESET_CONFIRM_MS
+            {
+                self.reset_deadline = None;
+                self.reset_released = false;
+                self.long_fired = true;
+                self.setup_fired = true;
+                self.reset_fired = true;
+                return Some(ButtonEvent::ResetConfirmed);
+            }
+            return None;
         }
         if self.stable
             && self.raw
@@ -396,6 +439,16 @@ impl Button {
         {
             self.setup_fired = true;
             return Some(ButtonEvent::Setup);
+        }
+        if self.stable
+            && self.raw
+            && !self.reset_fired
+            && now_ms.saturating_sub(self.pressed_at) >= RESET_REQUEST_MS
+        {
+            self.reset_fired = true;
+            self.reset_deadline = Some(now_ms.saturating_add(RESET_CONFIRM_WINDOW_MS));
+            self.reset_released = false;
+            return Some(ButtonEvent::ResetRequested);
         }
         None
     }
@@ -707,5 +760,51 @@ mod tests {
         assert_eq!(button.update(true, 4_000), None);
         assert_eq!(button.update(false, 4_010), None);
         assert_eq!(button.update(false, 4_040), None);
+    }
+
+    #[test]
+    fn reset_requires_release_and_a_second_confirmed_hold() {
+        let mut button = Button::new();
+        button.update(true, 0);
+        button.update(true, 30);
+        assert_eq!(button.update(true, 800), Some(ButtonEvent::Long));
+        assert_eq!(button.update(true, 3_000), Some(ButtonEvent::Setup));
+        assert_eq!(
+            button.update(true, 10_000),
+            Some(ButtonEvent::ResetRequested)
+        );
+        assert!(button.reset_pending());
+        assert_eq!(button.update(true, 11_000), None);
+        assert_eq!(button.update(false, 11_010), None);
+        assert_eq!(button.update(false, 11_040), None);
+        assert_eq!(button.update(true, 12_000), None);
+        assert_eq!(button.update(true, 12_030), None);
+        assert_eq!(button.update(true, 14_999), None);
+        assert_eq!(
+            button.update(true, 15_000),
+            Some(ButtonEvent::ResetConfirmed)
+        );
+        assert!(!button.reset_pending());
+        assert_eq!(button.update(true, 16_000), None);
+    }
+
+    #[test]
+    fn reset_confirmation_expires_without_erasing() {
+        let mut button = Button::new();
+        button.update(true, 0);
+        button.update(true, 30);
+        button.update(true, 800);
+        button.update(true, 3_000);
+        assert_eq!(
+            button.update(true, 10_000),
+            Some(ButtonEvent::ResetRequested)
+        );
+        button.update(false, 11_000);
+        button.update(false, 11_030);
+        button.update(true, 19_000);
+        button.update(true, 19_030);
+        assert_eq!(button.update(true, 20_000), None);
+        assert!(!button.reset_pending());
+        assert_eq!(button.update(true, 22_000), None);
     }
 }

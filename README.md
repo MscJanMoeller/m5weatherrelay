@@ -137,17 +137,51 @@ of sending a truncated packet. A scan is shortened to fit; if no network fits,
 it reports an error. Clients with the minimum 23-byte MTU may therefore be
 unable to use some commands.
 
-**Without hardware flash encryption, credentials are RAM-only.** The display
-shows `RAM ONLY` while connected, and they must be provisioned again after a
-restart. The firmware never enables flash encryption, burns eFuses, or writes
-the credentials to unencrypted flash. On a device already configured for flash
-encryption, credentials are saved in the encrypted `settings` partition only
-after a successful connection; two versioned, checksummed slots retain the
-previous record through an interrupted update. The format is a foundation for
-additional settings, not a filesystem. An invalid partition or a storage
-failure is logged and shown as `CFG ERROR`; provisioning reports an error
-rather than claiming persistence. Credentials can remain in RAM for the
-current session. A corrupt store is not automatically erased.
+Wi-Fi credentials are stored with authenticated encryption using
+[sequential-storage-secure](crates/sequential-storage-secure/README.md) and a
+key derived by [esp32-efuse-keys](crates/esp32-efuse-keys/README.md). Hardware
+flash encryption is not required. A protected HMAC-upstream key must already be
+provisioned externally; this firmware never burns eFuses. On an empty store it
+chooses the highest compatible key ID and pins it in flash. Compatibility does
+not verify key provenance: provisioning must do that separately. The pinned key
+is never automatically replaced if it becomes unavailable.
+
+At startup, `compatible eFuse HMAC key found` reports the highest compatible
+slot, even if storage metadata cannot be loaded; it does not mean that slot
+was selected. `secure storage key opened` identifies the slot actually
+selected for the store.
+
+Credentials are saved only after a successful connection and checked by
+reading them back. If the key, entropy or storage is unavailable, or loading
+fails, the display shows `CFG ERROR` and provisioning reports a storage
+failure. The current connection can still use credentials in RAM, but they
+will not survive reboot. Corrupt or unrecognized storage is not automatically
+cleared.
+
+**The new firmware integration is experimental and has not been validated on
+hardware.** It does not provide rollback protection; interrupted writes or
+corrupt storage can expose an older valid value or require a reset. HMAC
+peripheral waits have no enforced timeout. Assess these limitations, entropy,
+reset behavior and the application threat model before production use.
+
+To clear the new encrypted store and key selection, hold the button for ten
+seconds, release it when `RESET WIFI` is displayed, then hold it for three
+seconds within ten seconds. The RGB LED blinks yellow while awaiting
+confirmation, then blinks red while the reset is queued and during erasure.
+It turns green for two seconds on success before rebooting; a failure is
+indicated by solid red and `RST FAILED` on the display. If the LED driver cannot
+start, `LED ERROR` is displayed and erasure is blocked. The LED hardware itself
+cannot be checked by the driver.
+
+The device erases the credential and key-metadata partitions, but not the eFuse
+key or device names. An incomplete reset requires another confirmed reset unless
+all data and metadata have already been erased. The first hold also authorizes
+Wi-Fi setup at three seconds.
+
+The new credential partition reuses the old `settings` area. Existing
+credentials are not migrated: if that area contains old data, a confirmed
+reset is required before the new store can be used, and it erases that data.
+Re-enter credentials afterward.
 
 The non-secret hostname and device name are stored separately in a **plaintext**
 `names` partition, even when flash encryption is unavailable. This partition
@@ -161,22 +195,22 @@ nearby observers from capturing them or another nearby client from using the
 window. Only provision in a trusted environment. Disable verbose logs in the
 provisioning client: some clients can log submitted credentials. Application
 buffers are cleared on a best-effort basis, but radio/driver copies may remain
-in memory. Flash encryption protects data at rest, not against all physical
-access or tampering; checksums are not authentication. Secure boot and a
+in memory. Encryption at rest does not prevent all physical access, rollback
+or unauthorized firmware from using HMAC. Secure boot and a
 device-appropriate production eFuse and key-management process are separate
 requirements. Review Espressif's security documentation before making
 irreversible changes.
 
 The custom [partition table](partitions.csv) reserves `0x9000..0xafff` for
-encrypted credentials and `0xb000..0xcfff` for plaintext names. Existing
-devices need the updated partition table to persist names. Changing partition
-layouts can overwrite existing data. The normal
+encrypted credentials, `0xb000..0xcfff` for plaintext names, and
+`0xd000..0xefff` for key-selection metadata and a separate reset guard.
+Existing devices need the updated
+partition table. Changing partition layouts can overwrite existing data. The normal
 `cargo run` flashing command is for an unprotected development device; do not
 use it on a flash-encrypted or secure-boot device without a separately verified,
 compatible encrypted/signed flashing procedure. We have not validated such a
-procedure. The encrypted storage backend uses the published `esp-storage`
-crate; migrate to `esp_hal::flash` encrypted-partition APIs when a suitable
-version is published and verified.
+procedure. The secure store uses the `esp-storage` NOR interface, which reads
+and writes raw flash even when hardware flash encryption is enabled.
 
 Improv does not provide the ESPHome Native API, mDNS or Home Assistant
 entities; these are still future work. Full credential transfer, recovery,

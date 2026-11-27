@@ -1,0 +1,13 @@
+[package]
+name = "sequential-storage-secure"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[dependencies]
+chacha20poly1305 = { version = "0.10.1", default-features = false }
+embedded-storage-async = "0.4"
+sequential-storage = "8.0.2"
+zeroize = { version = "1", default-features = false }
