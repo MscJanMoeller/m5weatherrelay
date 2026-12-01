@@ -1,7 +1,8 @@
 # M5WeatherRelay
 Rust firmware for the M5Stack Unit C6L. It receives and decodes Ecowitt WS90
-weather sensor data. Home Assistant integration via the ESPHome Native API is
-planned, not yet implemented.
+weather sensor data and exposes it to Home Assistant through the ESPHome Native
+API with mDNS discovery. The Home Assistant side is tested on a host, not yet on
+hardware.
 
 ## Bring-up
 
@@ -13,6 +14,7 @@ rustup target add riscv32imac-unknown-none-elf
 cargo install espflash --locked
 cargo build --release --locked
 cargo run --release --locked
+espflash monitor --port COM3
 ```
 
 The build requires the sibling checkout `..\sx1262` on the local
@@ -26,24 +28,27 @@ for the radio to raise DIO1 and then reads the packet, while the HMI runs
 concurrently. Normal operation does not repeatedly print the receiver heartbeat
 or individual packets. Build with `--features verbose-rf-logs` to log packet
 counts, DIO1, received bytes, RSSI and decoded values. Errors and newly
-discovered devices remain visible without that feature. The decoder has been tested against a
+discovered devices remain visible without that feature. Every log line starts with the
+time since boot as `[seconds.millis]`, so the order and spacing of events from different
+services can be read from the serial output. The decoder has been tested against a
 capture from the separate bring-up project. The user has also reported
 successful WS90 reception and decoding with the Rust firmware on hardware;
 three reported packets are included in the decoder regression tests. The
 reported log did not specify the regional profile or independently verify
 measurement accuracy.
-Buzzer and RGB data pins are held low.
+The buzzer is held low. Reset feedback uses the OLED; the firmware does not
+control either LED.
 
 ### Testing the HMI
 
 The home screen is configured for the Ecowitt WS90 with ID `0x01136c`
 (70508). To select another sensor, receive a valid packet and note the line such as
-`HMI: 02 = Ecowitt ws90 device 0x0001136c` in the serial monitor. Set
-`HMI_HOME_SENSOR` in [config.rs](src/config.rs) to that sensor's complete
+`Measurements: 02 = Ecowitt ws90 device 0x0001136c` in the serial monitor. Set
+`home_sensor` in [main.rs](src/main.rs) to that sensor's complete
 identity, then rebuild and flash. For example, using the ID above:
 
 ```rust
-pub const HMI_HOME_SENSOR: Option<DeviceId> = Some(DeviceId {
+let home_sensor = Some(DeviceId {
     model: rf_sensor::SensorModelKey {
         vendor: "Ecowitt",
         model_id: "ws90",
@@ -54,24 +59,66 @@ pub const HMI_HOME_SENSOR: Option<DeviceId> = Some(DeviceId {
 
 Use the identity actually printed for your sensor; transmitted IDs can change
 after re-pairing. Until the configured sensor is received, home shows `--`.
-If `HMI_HOME_SENSOR` is set to `None`, home shows `SET HOME`.
+If `home_sensor` is set to `None`, home shows `SET HOME`.
 The button advances through climate, wind, rain/sun and power pages; hold it
 for at least 800 ms to return home. Pages are grouped by measurement type,
 with a two-character device alias on each row. Home is `01`; other devices
 receive aliases in discovery order, and the monitor prints the mapping.
 Home's temperature and humidity are not repeated on climate pages.
 
-The HMI stores at most 16 devices, reserving a slot for a configured home
+The firmware stores at most 16 devices, reserving a slot for a configured home
 sensor; capacity errors are reported in the monitor. Omitted values display
-`--`. By default the `?` after the alias means freshness is unknown:
-`HMI_STALE_AFTER_MS` is `None`. Set an appropriate timeout for your sensors
-in [config.rs](src/config.rs) to show fresh values without `?` and replace
-expired values with `--` and `!`. The rain total is the sensor's counter,
+`--`. The character after the alias is the freshness of that sensor: blank
+when a packet arrived within `stale_after_ms`, `!` when none did (its values
+show `--` and are not sent to Home Assistant), and `?` when freshness is
+unknown. `?` appears only if `stale_after_ms` in [main.rs](src/main.rs) is
+`None`; the default is one minute (about seven transmit intervals of the WS90,
+which sends every 8.8 s), so adjust it to other sensors' transmit interval. The rain total is the sensor's counter,
 not a rain rate or daily total; `rON`/`rOFF` is its rain-detection bit.
 The user has confirmed that the HMI works on hardware. The connectivity symbol
 now indicates whether Wi-Fi has an IPv4 configuration. The new Wi-Fi and
 setup indicators and their coexistence with RF reception still require hardware
 testing.
+
+### Home Assistant
+
+Once Wi-Fi is set up, the firmware advertises itself over mDNS as an
+`_esphomelib._tcp` service and serves the ESPHome Native API on TCP port 6053.
+Home Assistant's built-in **ESPHome** integration should then discover it; you
+can also add it by host name or address. Each sensor the relay has received
+becomes one entity per measurement (temperature, humidity, wind speed, wind
+gust, wind direction, illuminance, UV index, rain total, rain, and the
+battery and supercapacitor voltages as diagnostics). Entities appear when the
+first packet of a sensor arrives; Home Assistant is disconnected once so that
+it lists them again. Values that are missing or older than the sensor's expiry
+are unavailable. Entity names and keys depend on the model and the sensor's
+device ID, so a sensor that is re-paired with a new ID becomes new entities.
+
+The API has no password; Noise encryption with a pre-shared key protects it once
+a key is stored. Until then the relay is unprovisioned: it serves no
+measurements and only lets a client set a key, and only while its provisioning
+window is open. **Hold the button for three seconds, then add the device in Home
+Assistant within 60 seconds.** This is the gesture and window of the Wi-Fi setup
+below, so one hold opens both. While the window is closed, the relay answers a
+client's hello and then disconnects it with the reason `PROVISIONING_CLOSED`;
+Home Assistant retries later. When the window closes, unprovisioned connections
+that are still open are disconnected.
+
+Home Assistant begins with a plaintext request for the device's name, so an
+unprovisioned relay answers that, and a list without entities, over plaintext.
+It accepts a key only over a Noise handshake with the well-known all-zeros key,
+never over plaintext. Home Assistant generates a key and sets it that way on its
+first connection. The all-zeros handshake hides the key from passive sniffing,
+not from an active attacker nearby, so open the window only on a network you
+trust. Setting a key ends every connection opened before it. The all-zeros key
+is refused. A client that has the key can replace it. The key is kept in the
+encrypted settings store and is cleared only by the all-settings reset below,
+after which the window must be opened again.
+
+The API and the discovery are tested on a host against the Python
+`aioesphomeapi` client that Home Assistant uses, including the provisioning
+window and key handling. They have not yet been tried on hardware or with a
+running Home Assistant.
 
 ### Wi-Fi setup and configuration security
 
@@ -81,7 +128,8 @@ advertises as `M5WeatherRelay`. Use Home Assistant's **Improv via BLE**
 integration, or another compatible Improv BLE client. Hold the button for
 three seconds to authorize setup; the display shows `SETUP OK` during the
 60-second authorization window and `CONNECT` during the connection attempt.
-A failed attempt allows another try for 60 seconds. A successful connection
+The same hold opens the provisioning window of the Home Assistant API (see
+above). A failed attempt allows another try for 60 seconds. A successful connection
 requires DHCP, after which BLE provisioning stops. Holding the button again
 allows credentials to be replaced. If a replacement cannot connect, the relay
 retains and retries the previous working credentials. After an AP or DHCP loss,
@@ -127,7 +175,8 @@ fits in the negotiated notification size. Some security modes are
 omitted if the radio cannot map them to Improv's authentication types. Scanning
 may include networks this firmware cannot connect to, such as WPA3 networks.
 Changes to names require authorization. Hostnames are limited to 32 bytes and
-are sent to DHCP on the next connection; mDNS is not implemented. Device names
+are sent to DHCP on the next connection and announced over mDNS when they
+change. Device names
 are limited to 22 UTF-8 bytes and appear in subsequent BLE advertisements;
 the GAP device-name characteristic updates after reboot.
 
@@ -137,7 +186,8 @@ of sending a truncated packet. A scan is shortened to fit; if no network fits,
 it reports an error. Clients with the minimum 23-byte MTU may therefore be
 unable to use some commands.
 
-Wi-Fi credentials are stored with authenticated encryption using
+Wi-Fi credentials, device names and the API key share one authenticated-encrypted settings
+store using
 [sequential-storage-secure](crates/sequential-storage-secure/README.md) and a
 key derived by [esp32-efuse-keys](crates/esp32-efuse-keys/README.md). Hardware
 flash encryption is not required. A protected HMAC-upstream key must already be
@@ -151,8 +201,8 @@ slot, even if storage metadata cannot be loaded; it does not mean that slot
 was selected. `secure storage key opened` identifies the slot actually
 selected for the store.
 
-Credentials are saved only after a successful connection and checked by
-reading them back. If the key, entropy or storage is unavailable, or loading
+Credentials are saved only after a successful connection. Settings are checked
+by reading them back. If the key, entropy or storage is unavailable, or loading
 fails, the display shows `CFG ERROR` and provisioning reports a storage
 failure. The current connection can still use credentials in RAM, but they
 will not survive reboot. Corrupt or unrecognized storage is not automatically
@@ -164,30 +214,20 @@ corrupt storage can expose an older valid value or require a reset. HMAC
 peripheral waits have no enforced timeout. Assess these limitations, entropy,
 reset behavior and the application threat model before production use.
 
-To clear the new encrypted store and key selection, hold the button for ten
-seconds, release it when `RESET WIFI` is displayed, then hold it for three
-seconds within ten seconds. The RGB LED blinks yellow while awaiting
-confirmation, then blinks red while the reset is queued and during erasure.
-It turns green for two seconds on success before rebooting; a failure is
-indicated by solid red and `RST FAILED` on the display. If the LED driver cannot
-start, `LED ERROR` is displayed and erasure is blocked. The LED hardware itself
-cannot be checked by the driver.
+To erase **all settings**, including names, the API key and Wi-Fi credentials, and reset key
+selection, hold the button for ten seconds, release it when `RESET ALL` is
+displayed, then hold it for three seconds within ten seconds. The OLED shows
+`RESETTING` before erasure, `RESET OK` for two seconds before reboot, or
+`RST FAILED` on failure. The first hold also authorizes Wi-Fi setup at three
+seconds. An incomplete reset requires another confirmed reset unless all data
+and metadata have already been erased. The eFuse key is never erased.
 
-The device erases the credential and key-metadata partitions, but not the eFuse
-key or device names. An incomplete reset requires another confirmed reset unless
-all data and metadata have already been erased. The first hold also authorizes
-Wi-Fi setup at three seconds.
+The bottom-right status LED is part of the board's reset/boot circuit, not the
+programmable GPIO2 RGB LED in the button. The firmware does not drive either
+LED for reset feedback. See the [manufacturer schematic](https://docs.m5stack.com/en/unit/Unit_C6L).
 
-The new credential partition reuses the old `settings` area. Existing
-credentials are not migrated: if that area contains old data, a confirmed
-reset is required before the new store can be used, and it erases that data.
-Re-enter credentials afterward.
-
-The non-secret hostname and device name are stored separately in a **plaintext**
-`names` partition, even when flash encryption is unavailable. This partition
-never stores Wi-Fi credentials. Names use two checksummed slots; a missing,
-invalid or corrupt store is logged, and a name change fails rather than
-pretending it was saved.
+Previous storage layouts are not supported. After flashing the new partition
+table, perform a confirmed reset to erase old settings and then re-enter them.
 
 **Provisioning traffic is not encrypted or authenticated.** Physical button
 authorization limits when credentials can be submitted, but does not prevent
@@ -201,21 +241,20 @@ device-appropriate production eFuse and key-management process are separate
 requirements. Review Espressif's security documentation before making
 irreversible changes.
 
-The custom [partition table](partitions.csv) reserves `0x9000..0xafff` for
-encrypted credentials, `0xb000..0xcfff` for plaintext names, and
+The custom [partition table](partitions.csv) reserves `0x9000..0xcfff` for
+encrypted settings and
 `0xd000..0xefff` for key-selection metadata and a separate reset guard.
-Existing devices need the updated
-partition table. Changing partition layouts can overwrite existing data. The normal
+Changing partition layouts can overwrite existing data. The normal
 `cargo run` flashing command is for an unprotected development device; do not
 use it on a flash-encrypted or secure-boot device without a separately verified,
 compatible encrypted/signed flashing procedure. We have not validated such a
 procedure. The secure store uses the `esp-storage` NOR interface, which reads
 and writes raw flash even when hardware flash encryption is enabled.
 
-Improv does not provide the ESPHome Native API, mDNS or Home Assistant
-entities; these are still future work. Full credential transfer, recovery,
-encrypted persistence, and RF/HMI/Wi-Fi/BLE coexistence have not yet been
-validated on hardware.
+Improv only provisions Wi-Fi and the names; the ESPHome Native API, mDNS and the
+Home Assistant entities are separate (see above). Full credential transfer,
+recovery, encrypted persistence, and RF/HMI/Wi-Fi/BLE/API coexistence have not
+yet been validated on hardware.
 
 The workspace crate [improv-wifi-embedded](crates/improv-wifi-embedded)
 contains the `no_std` RPC parser, response encoder, and
@@ -253,29 +292,36 @@ Select the sensor's actual region and comply with local regulations. The
 selector-4 WS90 profiles use different modem settings and are not implemented.
 
 The allocation-free `rf-sensor` crate provides chip-neutral FSK settings, a
-decoder interface and a fixed-capacity registry. The firmware selects an `RfProfile`
+decoder interface and a registry. The firmware selects an `RfProfile`
 before configuring the radio; each packet is dispatched to all models
 explicitly associated with that profile. Profile IDs are globally unique and
 case-sensitive. Model keys are `(vendor, model_id)`; for example, WS90 uses
 `("Ecowitt", "ws90")`. Decoded data retains the individual device ID as well
-as the model identity. Different vendors can be composed into an application
-registry using typed enums and adapter functions. Register profile definitions
-before models; registration builds the profile-to-model links and reports
-duplicate keys, invalid references, and capacity failures without partial model
-registration. Select a registered profile, then pass its `fsk()` settings to
-the receiver and its packets to `decode()`.
+as the model identity. Different models can be composed into an application
+registry using the `sensor_registry!` macro, which generates a typed data enum
+with one variant per model. `Registry::new` borrows the profile and model declarations,
+which are static, and checks them once: it reports duplicate keys, invalid
+references and repeated capabilities. It needs no capacities and keeps no
+state of its own. Select a profile, then pass its `fsk()` settings to the
+receiver and its packets to `decode()`.
 
-The [application registry](src/sensor_registry.rs) owns composition: vendor
-crates supply profile definitions, models, and decoders, while the application
-provides a combined data enum and adapts each model decoder's successful result.
-Registry decoders return a shared `DecodeError`, so error enums and conversions
-are not needed in application composition. `SensorModel::with_decoder` retains
-vendor metadata and compatible profile IDs when adapting its data type. Register all needed profile definitions before
-their models; a shared profile is registered once, and models may reference it
-only when their complete RF settings and framing are known to be compatible.
-The three capacities are profiles, models, and model links **per profile**.
-Increase them when adding vendors. Definitions and models are static, while the
-constructed registry owns its links.
+The [application registry](src/services/rf/sensors.rs) owns composition: vendor
+crates supply profile definitions and decoders, while the application lists the
+decoders and vendor profile lists in one `rf_sensor::sensor_registry!`
+declaration. The macro generates `SensorData` (one variant per model), `Sample`
+forwarding, the model definitions, and the registry constructor. To add a sensor,
+implement `rf_sensor::Decoder` for a
+marker type (see `rf_ecowitt::Ws90`): it carries the vendor, model ID,
+compatible profile IDs, capabilities and the `decode` function.
+The macro wraps each decoder's result in the corresponding `SensorData` variant.
+For manual composition, `SensorModelDefinition::of::<D>()` creates a registry
+definition using a `From` conversion. The registry and
+`rf-sensor` own dispatch, length checks and ambiguity handling, so a decoder
+only recognises and validates its own packets. Each decoded packet carries its
+model's capabilities. Registry decoders return a shared `DecodeError`, so error
+enums and conversions are not needed in application composition. A shared
+profile is declared once, and models may reference it only when their complete
+RF settings and framing are known to be compatible.
 
 The active profile validates packet length and distinguishes unsupported,
 invalid and ambiguous packets. A callback reports every recognized invalid
@@ -305,16 +351,20 @@ the unit, and checked constructors reject mismatched or non-finite values.
 A sample is a complete
 snapshot: a supported measurement omitted from it is unavailable in that
 snapshot. Protocols that send partial updates require state assembly before
-providing a sample. The WS90 projection leaves pressure, unknown fields and
-the raw firmware byte on the protocol-specific data. Wind direction is
+providing a sample. The WS90 projection leaves pressure and unknown fields on
+the protocol-specific data. Its firmware byte is exposed as a `FirmwareVersion`
+text attribute, read as major.minor.patch digits (160 is 1.6.0); that encoding
+is confirmed only for that value.
+Wind direction is
 normalized to [0, 360), with out-of-range readings omitted. Device identity
 combines the registry model and transmitted ID; RF IDs can collide or change
 after re-pairing.
 
-Receive timestamps can be associated separately through `Received<T>`. The HMI
-keeps its own volatile snapshots and optional monotonic expiry; a shared sensor
-state service, rain-counter reset/rollover handling and ESPHome/Home Assistant
-mapping are not yet implemented. In particular, WS90 `RainTotal`
+Receive timestamps can be associated separately through `Received<T>`. The
+firmware keeps the latest sample of each sensor, with an optional monotonic
+expiry, in one shared store that the HMI and the Home Assistant API read;
+rain-counter reset/rollover handling is not implemented (Home Assistant treats
+the rain total as a total-increasing sensor). In particular, WS90 `RainTotal`
 is the reported counter, not a rate or a corrected lifetime total, and the
 rain-active bit is the sensor's own rain detection status.
 
@@ -352,7 +402,7 @@ received payload length that `read_packet` compares with the profile's
 radio link, so they are set with `Sx1262::with_board(BoardConfig)` and not in
 the profile. `BoardConfig::default()` is RadioLib's (1.6 V TCXO, DC-DC); `None`
 for `tcxo` selects a crystal. The tested 868 MHz Unit C6L uses
-`hardware::RADIO_BOARD` (3 V TCXO, LDO only). The preamble detector length follows from the profile: the longest of
+`rf::RADIO_BOARD` (3 V TCXO, LDO only). The preamble detector length follows from the profile: the longest of
 8, 16, 24 or 32 bits that fits the shorter of the sync word and the preamble.
 Unsupported settings are rejected. The image calibration uses the
 datasheet value of the ISM band containing the frequency (430-440, 470-510,

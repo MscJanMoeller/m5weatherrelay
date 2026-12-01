@@ -4,34 +4,8 @@
 pub mod profiles;
 pub mod ws90;
 
-use rf_sensor::model::{Attribute, DeviceId, Measurement, Sample};
-use rf_sensor::{DecodeError, InvalidReason, SensorModel};
-
-/// Decoded data for supported Ecowitt sensor families.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SensorData {
-    Ws90(ws90::SensorData),
-}
-
-impl Sample for SensorData {
-    fn device(&self) -> DeviceId {
-        match self {
-            Self::Ws90(data) => data.device(),
-        }
-    }
-
-    fn for_each_measurement(&self, f: &mut impl FnMut(Measurement)) {
-        match self {
-            Self::Ws90(data) => data.for_each_measurement(f),
-        }
-    }
-
-    fn for_each_attribute<'a>(&'a self, f: &mut impl FnMut(Attribute<'a>)) {
-        match self {
-            Self::Ws90(data) => data.for_each_attribute(f),
-        }
-    }
-}
+use rf_sensor::model::MeasurementKind;
+use rf_sensor::{DecodeError, InvalidReason, SensorModelDefinition};
 
 impl From<ws90::Error> for DecodeError {
     fn from(error: ws90::Error) -> Self {
@@ -77,35 +51,29 @@ impl From<ws90::Error> for DecodeError {
     }
 }
 
-/// Dispatches byte-aligned Ecowitt payloads by their family byte.
-pub struct Decoder;
-
-impl rf_sensor::Decoder for Decoder {
-    type SensorData = SensorData;
-    fn decode(&self, payload: &[u8]) -> Result<Self::SensorData, DecodeError> {
-        decode_ws90(payload)
-    }
-}
+/// The Ecowitt WS90. Other Ecowitt families are `Unsupported` until they have
+/// their own decoders.
+pub struct Ws90;
 
 pub const VENDOR: &str = "Ecowitt";
 pub const WS90_MODEL_ID: &str = "ws90";
 
-fn decode_ws90(payload: &[u8]) -> Result<SensorData, DecodeError> {
-    match payload.first().copied() {
-        None => Err(DecodeError::Invalid(InvalidReason::EmptyPayload)),
-        Some(ws90::FAMILY) => ws90::decode(payload)
-            .map(SensorData::Ws90)
-            .map_err(DecodeError::from),
-        Some(_) => Err(DecodeError::Unsupported),
+impl rf_sensor::Decoder for Ws90 {
+    type SensorData = ws90::SensorData;
+    const VENDOR: &'static str = VENDOR;
+    const MODEL_ID: &'static str = WS90_MODEL_ID;
+    const PROFILES: &'static [&'static str] = &profiles::WS90_PROFILE_IDS;
+    const CAPABILITIES: &'static [MeasurementKind] = &ws90::MEASUREMENT_CAPABILITIES;
+
+    fn decode(payload: &[u8]) -> Result<ws90::SensorData, DecodeError> {
+        match payload.first().copied() {
+            None => Err(DecodeError::Invalid(InvalidReason::EmptyPayload)),
+            Some(ws90::FAMILY) => ws90::decode(payload).map_err(DecodeError::from),
+            Some(_) => Err(DecodeError::Unsupported),
+        }
     }
 }
 
-pub const WS90_MODEL: SensorModel<SensorData> = SensorModel {
-    vendor: VENDOR,
-    model_id: WS90_MODEL_ID,
-    profiles: &profiles::WS90_PROFILE_IDS,
-    capabilities: &ws90::MEASUREMENT_CAPABILITIES,
-    decode: decode_ws90,
-};
+pub const WS90_MODEL: SensorModelDefinition<ws90::SensorData> = SensorModelDefinition::of::<Ws90>();
 
-pub static MODELS: [SensorModel<SensorData>; 1] = [WS90_MODEL];
+pub static MODELS: [SensorModelDefinition<ws90::SensorData>; 1] = [WS90_MODEL];

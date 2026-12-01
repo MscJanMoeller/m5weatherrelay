@@ -1,3 +1,5 @@
+//! Renders the HMI screen to the OLED display.
+
 use display_interface::AsyncWriteOnlyDataCommand;
 use embedded_graphics::{
     mono_font::{
@@ -9,15 +11,10 @@ use embedded_graphics::{
     text::{Baseline, Text},
 };
 use ssd1306::{
-    Ssd1306Async,
-    mode::{
-        BufferedGraphicsModeAsync, TerminalDisplaySizeAsync, TerminalModeAsync, TerminalModeError,
-    },
-    prelude::DisplayRotation,
-    size::DisplaySize64x48,
+    Ssd1306Async, mode::BufferedGraphicsModeAsync, prelude::DisplayRotation, size::DisplaySize64x48,
 };
 
-use crate::hmi::Screen;
+use super::Screen;
 
 pub const DISPLAY_ROTATION: DisplayRotation = DisplayRotation::Rotate180;
 
@@ -72,20 +69,6 @@ pub async fn draw_screen<DI: AsyncWriteOnlyDataCommand>(
     display.flush().await
 }
 
-pub async fn write_text<DI, SIZE>(
-    display: &mut Ssd1306Async<DI, SIZE, TerminalModeAsync>,
-    text: &str,
-) -> Result<(), TerminalModeError>
-where
-    DI: AsyncWriteOnlyDataCommand,
-    SIZE: TerminalDisplaySizeAsync,
-{
-    for character in text.chars() {
-        display.print_char(character).await?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,49 +110,6 @@ mod tests {
     }
 
     #[test]
-    fn writes_every_character_and_handles_newlines() {
-        let state = Rc::new(RefCell::new(State::default()));
-        let mut display = Ssd1306Async::new(
-            MockInterface(state.clone()),
-            DisplaySize64x48,
-            DISPLAY_ROTATION,
-        )
-        .into_terminal_mode();
-        block_on(display.init()).unwrap();
-
-        block_on(write_text(&mut display, "A\nBC")).unwrap();
-
-        let state = state.borrow();
-        assert!(state.commands.iter().any(|command| command == &[0xa0]));
-        assert!(state.commands.iter().any(|command| command == &[0xc0]));
-        assert_eq!(state.data.len(), 3);
-        assert_eq!(state.data[0], [0, 0x3e, 0x09, 0x09, 0x09, 0x09, 0x3e, 0]);
-        assert_eq!(state.data[1], [0, 0x3f, 0x25, 0x25, 0x25, 0x25, 0x1a, 0]);
-        assert_eq!(state.data[2], [0, 0x1e, 0x21, 0x21, 0x21, 0x21, 0x12, 0]);
-        assert_eq!(display.position().unwrap(), (2, 1));
-    }
-
-    #[test]
-    fn propagates_display_write_errors() {
-        let state = Rc::new(RefCell::new(State::default()));
-        let mut display = Ssd1306Async::new(
-            MockInterface(state.clone()),
-            DisplaySize64x48,
-            DISPLAY_ROTATION,
-        )
-        .into_terminal_mode();
-        block_on(display.init()).unwrap();
-        state.borrow_mut().fail_data = true;
-
-        assert!(matches!(
-            block_on(write_text(&mut display, "A")),
-            Err(TerminalModeError::InterfaceError(
-                DisplayError::BusWriteError
-            ))
-        ));
-    }
-
-    #[test]
     fn draws_a_screen_and_propagates_flush_errors() {
         let state = Rc::new(RefCell::new(State::default()));
         let mut display = Ssd1306Async::new(
@@ -179,7 +119,8 @@ mod tests {
         )
         .into_buffered_graphics_mode();
         block_on(display.init()).unwrap();
-        let screen = crate::hmi::Hmi::new(None, None).screen(0);
+        let screen = crate::services::hmi::Controller::default()
+            .screen(&crate::services::rf::Measurements::new(None, None), 0);
         block_on(draw_screen(&mut display, &screen)).unwrap();
         assert!(state.borrow().data.iter().flatten().any(|byte| *byte != 0));
         state.borrow_mut().fail_data = true;

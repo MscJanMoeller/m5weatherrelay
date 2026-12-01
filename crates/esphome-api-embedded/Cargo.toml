@@ -1,0 +1,19 @@
+[package]
+name = "esphome-api-embedded"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[dependencies]
+chacha20poly1305 = { version = "0.11", default-features = false }
+femtopb = "0.9"
+heapless = "0.9"
+hmac = "0.13"
+sha2 = { version = "0.11", default-features = false }
+x25519-dalek = { version = "3", default-features = false }
+zeroize = { version = "1", default-features = false }
+
+[dev-dependencies]
+snow = "0.10"

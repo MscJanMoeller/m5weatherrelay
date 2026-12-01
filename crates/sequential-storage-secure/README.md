@@ -2,7 +2,7 @@
 
 This independent `no_std` crate stores explicitly selected secrets as encrypted
 logical records in a `sequential-storage` map. It requires no allocator or
-ESP-IDF. The main firmware uses it for Wi-Fi credentials.
+ESP-IDF. The main firmware uses it for settings, including Wi-Fi credentials.
 
 **Not production-ready.** The firmware storage integration has not been
 validated on hardware. eFuse keys must be provisioned externally with `espefuse`; see its
@@ -24,8 +24,8 @@ individual raw writes would break its markers, alignment and recovery rules.
 For blocking `embedded-storage` implementations, use the existing
 `embassy_embedded_hal::adapter::BlockingAsync` adapter. The firmware uses this
 with `esp-storage`, the ESP32 key provider, and a pinned key ID; see
-[`esp32c6.rs`](../../src/settings/esp32c6.rs) and
-[`credentials.rs`](../../src/settings/credentials.rs).
+[`store.rs`](../../src/storage/store.rs), [`secure.rs`](../../src/storage/secure.rs)
+and the [security adapter](../../src/platform/security.rs).
 
 The range must be a dedicated, non-overlapping partition of at least two erase
 sectors, within flash capacity. Validate the partition table, permissions, and

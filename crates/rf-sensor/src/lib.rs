@@ -3,6 +3,7 @@
 
 pub mod model;
 mod profile;
+mod sensor_registry;
 pub use profile::{CrcConfig, CrcLength, FskSettings, WhiteningConfig};
 
 /// A decoder's packet recognition and validation result.
@@ -47,14 +48,27 @@ pub enum InvalidReason {
     },
 }
 
-/// Decode one byte-aligned payload after the radio has removed its sync word.
+/// A sensor model's packet decoder and the metadata that registers it.
 ///
-/// Implementations must use `Unsupported` for unrelated packets and return
-/// sensor data only after the packet's required integrity checks pass.
+/// Vendor crates implement this once per model and build the registry definition
+/// with [`SensorModelDefinition::of`]; the registry dispatches only through that
+/// definition.
+/// `decode` receives one byte-aligned payload after the radio has removed its
+/// sync word. Implementations must return `Unsupported` for unrelated packets
+/// and sensor data only after the packet's required integrity checks pass.
 pub trait Decoder {
     type SensorData;
 
-    fn decode(&self, payload: &[u8]) -> Result<Self::SensorData, DecodeError>;
+    /// Vendor name. Together with `MODEL_ID`, this is the registry key.
+    const VENDOR: &'static str;
+    /// Model identifier within this vendor, distinct from an individual device ID.
+    const MODEL_ID: &'static str;
+    /// IDs of explicitly compatible RF profiles.
+    const PROFILES: &'static [&'static str];
+    /// Unique measurements this model supports, independently of any packet.
+    const CAPABILITIES: &'static [model::MeasurementKind];
+
+    fn decode(payload: &[u8]) -> Result<Self::SensorData, DecodeError>;
 }
 
 /// A named receive configuration that can be registered independently of models.
@@ -64,8 +78,8 @@ pub struct RfProfileDefinition {
     pub fsk: FskSettings<'static>,
 }
 
-/// A sensor model, its vendor, compatible profiles, and typed decoder.
-pub struct SensorModel<S> {
+/// A sensor model's vendor, compatible profiles, and typed decoder.
+pub struct SensorModelDefinition<S> {
     /// Vendor name. Together with `model_id`, this is the registry key.
     pub vendor: &'static str,
     /// Model identifier within this vendor, distinct from an individual device ID.
@@ -74,34 +88,54 @@ pub struct SensorModel<S> {
     pub profiles: &'static [&'static str],
     /// Unique measurements this model supports, independently of any packet.
     pub capabilities: &'static [model::MeasurementKind],
+    /// Has the contract of [`Decoder::decode`].
     pub decode: fn(&[u8]) -> Result<S, DecodeError>,
 }
 
-impl<S> SensorModel<S> {
-    /// Preserve a vendor's model metadata while adapting its decoded data type.
-    pub const fn with_decoder<T>(
-        &self,
-        decode: fn(&[u8]) -> Result<T, DecodeError>,
-    ) -> SensorModel<T> {
-        SensorModel {
-            vendor: self.vendor,
-            model_id: self.model_id,
-            profiles: self.profiles,
-            capabilities: self.capabilities,
+fn decode_into<D: Decoder, S: From<D::SensorData>>(payload: &[u8]) -> Result<S, DecodeError> {
+    D::decode(payload).map(S::from)
+}
+
+impl<S> SensorModelDefinition<S> {
+    /// The registry definition for a vendor's [`Decoder`].
+    ///
+    /// The registry's data type `S` is either the decoder's own `SensorData`
+    /// or a type that implements `From<D::SensorData>`. Applications with
+    /// several models declare such a type with
+    /// [`sensor_models!`](crate::sensor_models).
+    pub const fn of<D: Decoder>() -> Self
+    where
+        S: From<D::SensorData>,
+    {
+        Self::with_decode::<D>(decode_into::<D, S>)
+    }
+
+    /// Like [`of`](Self::of), with an explicit conversion.
+    ///
+    /// `decode` must return the data of `D::decode`, converted to `S`.
+    pub const fn with_decode<D: Decoder>(decode: fn(&[u8]) -> Result<S, DecodeError>) -> Self {
+        Self {
+            vendor: D::VENDOR,
+            model_id: D::MODEL_ID,
+            profiles: D::PROFILES,
+            capabilities: D::CAPABILITIES,
             decode,
         }
     }
 }
 
-/// An allocation-free registry of profiles and their compatible model decoders.
+/// A validated, allocation-free view of static profile definitions and the
+/// model decoders compatible with them.
 ///
-/// The capacities are the number of profiles, models, and models per profile.
-/// Register profiles before models. Multi-vendor applications can use enums
-/// and adapter functions to unify vendor-specific results. All registered
-/// decoders use the shared [`DecodeError`] type.
-pub struct Registry<S: 'static, const P: usize, const M: usize, const L: usize> {
-    profiles: [Option<RfProfile<S, L>>; P],
-    models: [Option<&'static SensorModel<S>>; M],
+/// The application passes the vendors' profile lists and its model list to
+/// [`Registry::new`], which checks them once. Multi-model applications unify
+/// the models' results in an enum that implements `From` for each model's
+/// data, which [`sensor_models!`](crate::sensor_models) declares
+/// (see [`SensorModelDefinition::of`]). All decoders use the shared
+/// [`DecodeError`] type.
+pub struct Registry<S: 'static> {
+    profiles: &'static [&'static [RfProfileDefinition]],
+    models: &'static [SensorModelDefinition<S>],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,16 +164,6 @@ pub enum RegistrationError {
         model: SensorModelKey,
         measurement: model::MeasurementKind,
     },
-    ProfileCapacityExceeded {
-        capacity: usize,
-    },
-    ModelCapacityExceeded {
-        capacity: usize,
-    },
-    ProfileModelCapacityExceeded {
-        profile_id: &'static str,
-        capacity: usize,
-    },
 }
 
 /// Registry identity of a sensor model, not an individual device.
@@ -153,6 +177,8 @@ pub struct SensorModelKey {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Decoded<S> {
     pub model: SensorModelKey,
+    /// The model's declared measurements, as in [`SensorModelDefinition::capabilities`].
+    pub capabilities: &'static [model::MeasurementKind],
     pub data: S,
 }
 
@@ -180,148 +206,94 @@ pub enum DispatchError {
     },
 }
 
-impl<S, const P: usize, const M: usize, const L: usize> Registry<S, P, M, L> {
-    pub const fn new() -> Self {
-        Self {
-            profiles: [const { None }; P],
-            models: [None; M],
-        }
-    }
-
-    /// Build a registry from static definitions, registering profiles first.
-    pub fn from_definitions(
-        profiles: &'static [RfProfileDefinition],
-        models: &'static [SensorModel<S>],
+impl<S> Registry<S> {
+    /// Check the profiles and models once and borrow them for dispatch.
+    ///
+    /// `profiles` holds each vendor's profile list. Profile IDs must be unique
+    /// across all of them, model keys must be unique, and every profile a
+    /// model references must exist.
+    pub fn new(
+        profiles: &'static [&'static [RfProfileDefinition]],
+        models: &'static [SensorModelDefinition<S>],
     ) -> Result<Self, RegistrationError> {
-        let mut registry = Self::new();
-        for profile in profiles {
-            registry.register_profile(profile)?;
+        let registry = Self { profiles, models };
+        for (index, profile) in registry.profiles().enumerate() {
+            if registry
+                .profiles()
+                .take(index)
+                .any(|other| other.id() == profile.id())
+            {
+                return Err(RegistrationError::DuplicateProfile { id: profile.id() });
+            }
         }
-        for model in models {
-            registry.register_model(model)?;
+        for (index, model) in models.iter().enumerate() {
+            let key = SensorModelKey {
+                vendor: model.vendor,
+                model_id: model.model_id,
+            };
+            if models[..index]
+                .iter()
+                .any(|other| other.vendor == model.vendor && other.model_id == model.model_id)
+            {
+                return Err(RegistrationError::DuplicateModel {
+                    vendor: model.vendor,
+                    model_id: model.model_id,
+                });
+            }
+            for (index, &measurement) in model.capabilities.iter().enumerate() {
+                if model.capabilities[..index].contains(&measurement) {
+                    return Err(RegistrationError::DuplicateMeasurementCapability {
+                        model: key,
+                        measurement,
+                    });
+                }
+            }
+            for (index, &profile_id) in model.profiles.iter().enumerate() {
+                if model.profiles[..index].contains(&profile_id) {
+                    return Err(RegistrationError::DuplicateProfileReference {
+                        model: key,
+                        profile_id,
+                    });
+                }
+                if registry.select_profile(profile_id).is_err() {
+                    return Err(RegistrationError::UnknownProfileReference {
+                        model: key,
+                        profile_id,
+                    });
+                }
+            }
         }
         Ok(registry)
     }
 
-    pub fn profiles(&self) -> impl Iterator<Item = &RfProfile<S, L>> {
-        self.profiles.iter().flatten()
+    pub fn profiles(&self) -> impl Iterator<Item = RfProfile<S>> + use<S> {
+        let models = self.models;
+        self.profiles
+            .iter()
+            .flat_map(|group| group.iter())
+            .map(move |definition| RfProfile { definition, models })
     }
 
-    pub fn models(&self) -> impl Iterator<Item = &SensorModel<S>> {
-        self.models.iter().flatten().copied()
-    }
-
-    pub fn register_profile(
-        &mut self,
-        definition: &'static RfProfileDefinition,
-    ) -> Result<(), RegistrationError> {
-        if self.profiles().any(|profile| profile.id() == definition.id) {
-            return Err(RegistrationError::DuplicateProfile { id: definition.id });
-        }
-        let slot = self
-            .profiles
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .ok_or(RegistrationError::ProfileCapacityExceeded { capacity: P })?;
-        *slot = Some(RfProfile {
-            definition,
-            models: [None; L],
-        });
-        Ok(())
-    }
-
-    /// Add a model to every referenced profile, or leave the registry unchanged.
-    pub fn register_model(
-        &mut self,
-        model: &'static SensorModel<S>,
-    ) -> Result<(), RegistrationError> {
-        let key = SensorModelKey {
-            vendor: model.vendor,
-            model_id: model.model_id,
-        };
-        if self
-            .models()
-            .any(|other| other.vendor == model.vendor && other.model_id == model.model_id)
-        {
-            return Err(RegistrationError::DuplicateModel {
-                vendor: model.vendor,
-                model_id: model.model_id,
-            });
-        }
-        for (index, &measurement) in model.capabilities.iter().enumerate() {
-            if model.capabilities[..index].contains(&measurement) {
-                return Err(RegistrationError::DuplicateMeasurementCapability {
-                    model: key,
-                    measurement,
-                });
-            }
-        }
-        for (index, &reference) in model.profiles.iter().enumerate() {
-            if model.profiles[..index].contains(&reference) {
-                return Err(RegistrationError::DuplicateProfileReference {
-                    model: key,
-                    profile_id: reference,
-                });
-            }
-            let profile = self
-                .profiles()
-                .find(|profile| profile.id() == reference)
-                .ok_or(RegistrationError::UnknownProfileReference {
-                    model: key,
-                    profile_id: reference,
-                })?;
-            if profile.models.iter().all(Option::is_some) {
-                return Err(RegistrationError::ProfileModelCapacityExceeded {
-                    profile_id: reference,
-                    capacity: L,
-                });
-            }
-        }
-        let model_slot = self
-            .models
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .ok_or(RegistrationError::ModelCapacityExceeded { capacity: M })?;
-        *model_slot = Some(model);
-        for profile in self.profiles.iter_mut().flatten() {
-            if model.profiles.contains(&profile.id()) {
-                // Capacity was checked for every referenced profile above.
-                let slot = profile
-                    .models
-                    .iter_mut()
-                    .find(|slot| slot.is_none())
-                    .expect("validated profile model capacity");
-                *slot = Some(model);
-            }
-        }
-        Ok(())
+    pub fn models(&self) -> impl Iterator<Item = &'static SensorModelDefinition<S>> {
+        self.models.iter()
     }
 
     /// Select by exact, case-sensitive profile ID.
-    pub fn select_profile(
-        &self,
-        profile_id: &str,
-    ) -> Result<&RfProfile<S, L>, ProfileSelectionError> {
+    pub fn select_profile(&self, profile_id: &str) -> Result<RfProfile<S>, ProfileSelectionError> {
         self.profiles()
             .find(|profile| profile.id() == profile_id)
             .ok_or(ProfileSelectionError::ProfileNotFound)
     }
 }
 
-impl<S, const P: usize, const M: usize, const L: usize> Default for Registry<S, P, M, L> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// A registered profile and its compatible decoders.
+/// A profile and the registered decoders that reference it.
 /// Configure the receiver with its settings before decoding post-sync bytes.
-pub struct RfProfile<S: 'static, const L: usize> {
+pub struct RfProfile<S: 'static> {
     definition: &'static RfProfileDefinition,
-    models: [Option<&'static SensorModel<S>>; L],
+    models: &'static [SensorModelDefinition<S>],
 }
 
-impl<S, const L: usize> RfProfile<S, L> {
+impl<S> RfProfile<S> {
     pub fn id(&self) -> &'static str {
         self.definition.id
     }
@@ -330,8 +302,12 @@ impl<S, const L: usize> RfProfile<S, L> {
         &self.definition.fsk
     }
 
-    pub fn models(&self) -> impl Iterator<Item = &SensorModel<S>> {
-        self.models.iter().flatten().copied()
+    /// The registered models that list this profile, in registration order.
+    pub fn models(&self) -> impl Iterator<Item = &'static SensorModelDefinition<S>> + use<S> {
+        let id = self.id();
+        self.models
+            .iter()
+            .filter(move |model| model.profiles.contains(&id))
     }
 
     /// Reports every recognized invalid candidate through `on_invalid`, even if
@@ -363,7 +339,11 @@ impl<S, const L: usize> RfProfile<S, L> {
                 Ok(data) => {
                     matches += 1;
                     if first.is_none() {
-                        first = Some(Decoded { model: id, data });
+                        first = Some(Decoded {
+                            model: id,
+                            capabilities: model.capabilities,
+                            data,
+                        });
                     } else if second.is_none() {
                         second = Some(id);
                     }

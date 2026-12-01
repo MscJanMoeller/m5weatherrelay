@@ -35,6 +35,22 @@ pub trait NonceSource {
     fn fill_nonce(&mut self, nonce: &mut [u8; NONCE_LEN]) -> Result<(), Self::Error>;
 }
 
+impl<K: KeyProvider> KeyProvider for &mut K {
+    type Error = K::Error;
+
+    fn derive_key(&mut self, output: &mut [u8; 32]) -> Result<(), Self::Error> {
+        (**self).derive_key(output)
+    }
+}
+
+impl<R: NonceSource> NonceSource for &mut R {
+    type Error = R::Error;
+
+    fn fill_nonce(&mut self, nonce: &mut [u8; NONCE_LEN]) -> Result<(), Self::Error> {
+        (**self).fill_nonce(nonce)
+    }
+}
+
 #[derive(Debug)]
 pub enum Error<F, K, R> {
     Storage(sequential_storage::Error<F>),

@@ -186,7 +186,7 @@ pub struct Received<T> {
 
 /// A vendor-neutral, complete snapshot of a device's measurements.
 ///
-/// Supported measurements are declared independently on `SensorModel`.
+/// Supported measurements are declared independently on `SensorModelDefinition`.
 /// A supported measurement omitted from a snapshot is unavailable in that
 /// snapshot; the consumer must not retain an earlier value as if it were
 /// current. Implementations must emit only

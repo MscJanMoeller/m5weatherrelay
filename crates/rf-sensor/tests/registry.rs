@@ -1,7 +1,7 @@
 use rf_sensor::model::MeasurementKind;
 use rf_sensor::{
     DecodeError, Decoded, Decoder, DispatchError, FskSettings, InvalidPacket, InvalidReason,
-    ProfileSelectionError, RegistrationError, Registry, RfProfileDefinition, SensorModel,
+    ProfileSelectionError, RegistrationError, Registry, RfProfileDefinition, SensorModelDefinition,
     SensorModelKey,
 };
 
@@ -10,6 +10,12 @@ enum SensorData {
     VendorA(u8),
     VendorB(u8),
     Other(u8),
+}
+
+impl From<u8> for SensorData {
+    fn from(value: u8) -> Self {
+        Self::Other(value)
+    }
 }
 
 const INVALID_A: InvalidReason = InvalidReason::Other {
@@ -53,10 +59,15 @@ static PROFILES: [RfProfileDefinition; 2] = [
 struct VendorA;
 
 impl Decoder for VendorA {
-    type SensorData = u8;
-    fn decode(&self, bytes: &[u8]) -> Result<u8, DecodeError> {
+    type SensorData = SensorData;
+    const VENDOR: &'static str = "Vendor A";
+    const MODEL_ID: &'static str = "shared-model";
+    const PROFILES: &'static [&'static str] = &["shared"];
+    const CAPABILITIES: &'static [MeasurementKind] = &[];
+
+    fn decode(bytes: &[u8]) -> Result<SensorData, DecodeError> {
         match bytes {
-            [0xa0 | 0xdd, value] => Ok(*value),
+            [0xa0 | 0xdd, value] => Ok(SensorData::VendorA(*value)),
             [0xee | 0xef, _] => Err(DecodeError::Invalid(INVALID_A)),
             _ => Err(DecodeError::Unsupported),
         }
@@ -66,22 +77,19 @@ impl Decoder for VendorA {
 struct VendorB;
 
 impl Decoder for VendorB {
-    type SensorData = u8;
-    fn decode(&self, bytes: &[u8]) -> Result<u8, DecodeError> {
+    type SensorData = SensorData;
+    const VENDOR: &'static str = "Vendor B";
+    const MODEL_ID: &'static str = "shared-model";
+    const PROFILES: &'static [&'static str] = &["shared"];
+    const CAPABILITIES: &'static [MeasurementKind] = &[];
+
+    fn decode(bytes: &[u8]) -> Result<SensorData, DecodeError> {
         match bytes {
-            [0xb0 | 0xdd | 0xef, value] => Ok(*value),
+            [0xb0 | 0xdd | 0xef, value] => Ok(SensorData::VendorB(*value)),
             [0xee, _] => Err(DecodeError::Invalid(INVALID_B)),
             _ => Err(DecodeError::Unsupported),
         }
     }
-}
-
-fn decode_a(bytes: &[u8]) -> Result<SensorData, DecodeError> {
-    VendorA.decode(bytes).map(SensorData::VendorA)
-}
-
-fn decode_b(bytes: &[u8]) -> Result<SensorData, DecodeError> {
-    VendorB.decode(bytes).map(SensorData::VendorB)
 }
 
 fn decode_other(bytes: &[u8]) -> Result<SensorData, DecodeError> {
@@ -98,36 +106,24 @@ fn decode_invalid(bytes: &[u8]) -> Result<SensorData, DecodeError> {
     }
 }
 
-static MODELS: [SensorModel<SensorData>; 5] = [
-    SensorModel {
-        vendor: "Vendor A",
-        model_id: "shared-model",
-        profiles: &["shared"],
-        capabilities: &[],
-        decode: decode_a,
-    },
-    SensorModel {
-        vendor: "Vendor B",
-        model_id: "shared-model",
-        profiles: &["shared"],
-        capabilities: &[],
-        decode: decode_b,
-    },
-    SensorModel {
+static MODELS: [SensorModelDefinition<SensorData>; 5] = [
+    SensorModelDefinition::of::<VendorA>(),
+    SensorModelDefinition::of::<VendorB>(),
+    SensorModelDefinition {
         vendor: "Vendor C",
         model_id: "other-model",
         profiles: &["other"],
         capabilities: &[],
         decode: decode_other,
     },
-    SensorModel {
+    SensorModelDefinition {
         vendor: "Vendor D",
         model_id: "overlap",
         profiles: &["shared"],
         capabilities: &[],
         decode: decode_other,
     },
-    SensorModel {
+    SensorModelDefinition {
         vendor: "Vendor E",
         model_id: "invalid",
         profiles: &["shared"],
@@ -135,10 +131,12 @@ static MODELS: [SensorModel<SensorData>; 5] = [
         decode: decode_invalid,
     },
 ];
-type TestRegistry = Registry<SensorData, 2, 5, 5>;
+type TestRegistry = Registry<SensorData>;
+
+static PROFILE_LISTS: [&[RfProfileDefinition]; 1] = [&PROFILES];
 
 fn registry() -> TestRegistry {
-    TestRegistry::from_definitions(&PROFILES, &MODELS).unwrap()
+    TestRegistry::new(&PROFILE_LISTS, &MODELS).unwrap()
 }
 
 fn model(vendor: &'static str, model_id: &'static str) -> SensorModelKey {
@@ -158,6 +156,7 @@ fn selected_profile_dispatches_all_compatible_vendors_and_devices() {
             [0xa0, 1],
             Decoded {
                 model: model("Vendor A", "shared-model"),
+                capabilities: &[],
                 data: SensorData::VendorA(1),
             },
         ),
@@ -165,6 +164,7 @@ fn selected_profile_dispatches_all_compatible_vendors_and_devices() {
             [0xa0, 2],
             Decoded {
                 model: model("Vendor A", "shared-model"),
+                capabilities: &[],
                 data: SensorData::VendorA(2),
             },
         ),
@@ -172,6 +172,7 @@ fn selected_profile_dispatches_all_compatible_vendors_and_devices() {
             [0xb0, 3],
             Decoded {
                 model: model("Vendor B", "shared-model"),
+                capabilities: &[],
                 data: SensorData::VendorB(3),
             },
         ),
@@ -195,6 +196,7 @@ fn does_not_dispatch_models_for_another_profile_even_at_the_same_frequency() {
         shared.decode(&[0xc0, 5], |_| panic!("unexpected diagnostic")),
         Ok(Decoded {
             model: model("Vendor D", "overlap"),
+            capabilities: &[],
             data: SensorData::Other(5),
         })
     );
@@ -206,6 +208,7 @@ fn does_not_dispatch_models_for_another_profile_even_at_the_same_frequency() {
         other.decode(&[0xc0, 5], |_| panic!("unexpected diagnostic")),
         Ok(Decoded {
             model: model("Vendor C", "other-model"),
+            capabilities: &[],
             data: SensorData::Other(5)
         })
     );
@@ -255,6 +258,7 @@ fn reports_invalid_candidates_even_when_another_model_succeeds() {
         active.decode(&[0xef, 9], |item| invalid.push(item)),
         Ok(Decoded {
             model: model("Vendor B", "shared-model"),
+            capabilities: &[],
             data: SensorData::VendorB(9)
         })
     );
@@ -268,6 +272,45 @@ fn reports_invalid_candidates_even_when_another_model_succeeds() {
 }
 
 #[test]
+fn registry_entry_converts_decoder_data_and_reports_model_capabilities() {
+    struct Converted;
+
+    impl Decoder for Converted {
+        type SensorData = u8;
+        const VENDOR: &'static str = "Vendor G";
+        const MODEL_ID: &'static str = "converted";
+        const PROFILES: &'static [&'static str] = &["converted"];
+        const CAPABILITIES: &'static [MeasurementKind] = &[MeasurementKind::Temperature];
+
+        fn decode(bytes: &[u8]) -> Result<u8, DecodeError> {
+            match bytes {
+                [0xc0, value] => Ok(*value),
+                _ => Err(DecodeError::Unsupported),
+            }
+        }
+    }
+
+    static CONVERTED_PROFILES: [RfProfileDefinition; 1] = [RfProfileDefinition {
+        id: "converted",
+        fsk: fsk(),
+    }];
+    static CONVERTED_LISTS: [&[RfProfileDefinition]; 1] = [&CONVERTED_PROFILES];
+    static CONVERTED_MODELS: [SensorModelDefinition<SensorData>; 1] =
+        [SensorModelDefinition::of::<Converted>()];
+
+    let registry = Registry::<SensorData>::new(&CONVERTED_LISTS, &CONVERTED_MODELS).unwrap();
+    let profile = registry.select_profile("converted").unwrap();
+    assert_eq!(
+        profile.decode(&[0xc0, 7], |_| panic!("unexpected diagnostic")),
+        Ok(Decoded {
+            model: model("Vendor G", "converted"),
+            capabilities: &[MeasurementKind::Temperature],
+            data: SensorData::Other(7),
+        })
+    );
+}
+
+#[test]
 fn reports_decoder_length_error_with_model_identity() {
     fn wrong_length(_bytes: &[u8]) -> Result<SensorData, DecodeError> {
         Err(DecodeError::UnexpectedLength {
@@ -275,16 +318,14 @@ fn reports_decoder_length_error_with_model_identity() {
             actual: 2,
         })
     }
-    static MODEL: SensorModel<SensorData> = SensorModel {
+    static LENGTH_CHECK: [SensorModelDefinition<SensorData>; 1] = [SensorModelDefinition {
         vendor: "Vendor A",
         model_id: "length-check",
         profiles: &["shared"],
         capabilities: &[],
         decode: wrong_length,
-    };
-    let mut registry = Registry::<SensorData, 1, 1, 1>::new();
-    registry.register_profile(&PROFILES[0]).unwrap();
-    registry.register_model(&MODEL).unwrap();
+    }];
+    let registry = TestRegistry::new(&PROFILE_LISTS, &LENGTH_CHECK).unwrap();
     let mut invalid = Vec::new();
     assert_eq!(
         registry
@@ -352,28 +393,34 @@ fn rejects_duplicate_profile_ids_and_duplicate_vendor_model_keys() {
             fsk: fsk(),
         },
     ];
-    static DUPLICATE_MODELS: [SensorModel<SensorData>; 2] = [
-        SensorModel {
+    static DUPLICATE_MODELS: [SensorModelDefinition<SensorData>; 2] = [
+        SensorModelDefinition {
             vendor: "Vendor A",
             model_id: "same",
             profiles: &["shared"],
             capabilities: &[],
-            decode: decode_a,
+            decode: VendorA::decode,
         },
-        SensorModel {
+        SensorModelDefinition {
             vendor: "Vendor A",
             model_id: "same",
             profiles: &["other"],
             capabilities: &[],
-            decode: decode_b,
+            decode: VendorB::decode,
         },
     ];
+    static DUPLICATE_LISTS: [&[RfProfileDefinition]; 1] = [&DUPLICATE_PROFILES];
+    static LISTS_WITH_SAME_PROFILES: [&[RfProfileDefinition]; 2] = [&PROFILES, &PROFILES];
     assert!(matches!(
-        TestRegistry::from_definitions(&DUPLICATE_PROFILES, &[]),
+        TestRegistry::new(&DUPLICATE_LISTS, &[]),
         Err(RegistrationError::DuplicateProfile { id: "same" })
     ));
     assert!(matches!(
-        TestRegistry::from_definitions(&PROFILES, &DUPLICATE_MODELS),
+        TestRegistry::new(&LISTS_WITH_SAME_PROFILES, &[]),
+        Err(RegistrationError::DuplicateProfile { id: "shared" })
+    ));
+    assert!(matches!(
+        TestRegistry::new(&PROFILE_LISTS, &DUPLICATE_MODELS),
         Err(RegistrationError::DuplicateModel {
             vendor: "Vendor A",
             model_id: "same"
@@ -383,22 +430,22 @@ fn rejects_duplicate_profile_ids_and_duplicate_vendor_model_keys() {
 
 #[test]
 fn rejects_unknown_or_repeated_model_profile_references() {
-    static UNKNOWN: [SensorModel<SensorData>; 1] = [SensorModel {
+    static UNKNOWN: [SensorModelDefinition<SensorData>; 1] = [SensorModelDefinition {
         vendor: "Vendor A",
         model_id: "model",
         profiles: &["missing"],
         capabilities: &[],
-        decode: decode_a,
+        decode: VendorA::decode,
     }];
-    static REPEATED: [SensorModel<SensorData>; 1] = [SensorModel {
+    static REPEATED: [SensorModelDefinition<SensorData>; 1] = [SensorModelDefinition {
         vendor: "Vendor A",
         model_id: "model",
         profiles: &["shared", "shared"],
         capabilities: &[],
-        decode: decode_a,
+        decode: VendorA::decode,
     }];
     assert!(matches!(
-        TestRegistry::from_definitions(&PROFILES, &UNKNOWN),
+        TestRegistry::new(&PROFILE_LISTS, &UNKNOWN),
         Err(RegistrationError::UnknownProfileReference {
             model: SensorModelKey {
                 vendor: "Vendor A",
@@ -408,7 +455,7 @@ fn rejects_unknown_or_repeated_model_profile_references() {
         })
     ));
     assert!(matches!(
-        TestRegistry::from_definitions(&PROFILES, &REPEATED),
+        TestRegistry::new(&PROFILE_LISTS, &REPEATED),
         Err(RegistrationError::DuplicateProfileReference {
             model: SensorModelKey {
                 vendor: "Vendor A",
@@ -420,168 +467,87 @@ fn rejects_unknown_or_repeated_model_profile_references() {
 }
 
 #[test]
-fn rejects_duplicate_measurement_capabilities_without_registering_the_model() {
+fn rejects_duplicate_measurement_capabilities() {
     const TEMPERATURE: MeasurementKind = MeasurementKind::Temperature;
-    static DUPLICATE: SensorModel<SensorData> = SensorModel {
+    static DUPLICATE: [SensorModelDefinition<SensorData>; 1] = [SensorModelDefinition {
         vendor: "Vendor A",
         model_id: "duplicate-capability",
         profiles: &["shared"],
         capabilities: &[TEMPERATURE, TEMPERATURE],
-        decode: decode_a,
-    };
-    let mut registry = Registry::<SensorData, 2, 1, 1>::new();
-    registry.register_profile(&PROFILES[0]).unwrap();
+        decode: VendorA::decode,
+    }];
     assert_eq!(
-        registry.register_model(&DUPLICATE),
-        Err(RegistrationError::DuplicateMeasurementCapability {
+        TestRegistry::new(&PROFILE_LISTS, &DUPLICATE).err(),
+        Some(RegistrationError::DuplicateMeasurementCapability {
             model: model("Vendor A", "duplicate-capability"),
             measurement: TEMPERATURE,
         })
     );
-    assert_eq!(registry.models().count(), 0);
-    assert_eq!(
-        registry.select_profile("shared").unwrap().models().count(),
-        0
-    );
 }
 
-static BOTH_PROFILES: SensorModel<SensorData> = SensorModel {
-    vendor: "Vendor F",
-    model_id: "both",
-    profiles: &["shared", "other"],
-    capabilities: &[],
-    decode: decode_b,
-};
-
 #[test]
-fn registration_adds_model_links_to_each_compatible_profile() {
-    let mut registry = Registry::<SensorData, 2, 3, 2>::new();
-    registry.register_profile(&PROFILES[0]).unwrap();
-    registry.register_profile(&PROFILES[1]).unwrap();
-    assert_eq!(
-        registry.select_profile("shared").unwrap().models().count(),
-        0
-    );
-    assert_eq!(
-        registry
-            .select_profile("shared")
-            .unwrap()
-            .decode(&[0xb0, 7], |_| panic!("unexpected diagnostic")),
-        Err(DispatchError::Unsupported)
-    );
-    registry.register_model(&MODELS[0]).unwrap();
-    registry.register_model(&MODELS[2]).unwrap();
-    registry.register_model(&BOTH_PROFILES).unwrap();
-    for (profile_id, expected_vendor) in [("shared", "Vendor A"), ("other", "Vendor C")] {
+fn dispatches_a_model_for_each_profile_it_lists() {
+    static LISTED: [SensorModelDefinition<SensorData>; 2] = [
+        SensorModelDefinition {
+            vendor: "Vendor C",
+            model_id: "other-model",
+            profiles: &["other"],
+            capabilities: &[],
+            decode: decode_other,
+        },
+        SensorModelDefinition {
+            vendor: "Vendor F",
+            model_id: "both",
+            profiles: &["shared", "other"],
+            capabilities: &[],
+            decode: VendorB::decode,
+        },
+    ];
+    let registry = TestRegistry::new(&PROFILE_LISTS, &LISTED).unwrap();
+    for (profile_id, expected) in [
+        ("shared", &["Vendor F"][..]),
+        ("other", &["Vendor C", "Vendor F"]),
+    ] {
         let profile = registry.select_profile(profile_id).unwrap();
         let vendors: Vec<_> = profile.models().map(|model| model.vendor).collect();
-        assert_eq!(vendors, [expected_vendor, "Vendor F"]);
+        assert_eq!(vendors, expected);
         assert_eq!(
             profile.decode(&[0xb0, 7], |_| panic!("unexpected diagnostic")),
             Ok(Decoded {
                 model: model("Vendor F", "both"),
+                capabilities: &[],
                 data: SensorData::VendorB(7),
             })
         );
     }
-    assert_eq!(registry.models().count(), 3);
 }
 
 #[test]
-fn registration_failure_does_not_add_partial_model_links() {
-    static MISSING: SensorModel<SensorData> = SensorModel {
-        vendor: "Vendor F",
-        model_id: "missing",
-        profiles: &["shared", "missing"],
+fn combines_the_profile_lists_of_several_vendors() {
+    static VENDOR_PROFILES: [RfProfileDefinition; 1] = [RfProfileDefinition {
+        id: "vendor-profile",
+        fsk: fsk(),
+    }];
+    static VENDOR_MODELS: [SensorModelDefinition<SensorData>; 1] = [SensorModelDefinition {
+        vendor: "Vendor H",
+        model_id: "model",
+        profiles: &["vendor-profile"],
         capabilities: &[],
-        decode: decode_a,
-    };
-    static REPEATED: SensorModel<SensorData> = SensorModel {
-        vendor: "Vendor F",
-        model_id: "repeated",
-        profiles: &["shared", "shared"],
-        capabilities: &[],
-        decode: decode_a,
-    };
-    let mut registry = Registry::<SensorData, 2, 3, 1>::new();
-    registry.register_profile(&PROFILES[0]).unwrap();
-    registry.register_profile(&PROFILES[1]).unwrap();
-    registry.register_model(&MODELS[2]).unwrap();
-    assert!(matches!(
-        registry.register_model(&MISSING),
-        Err(RegistrationError::UnknownProfileReference {
-            profile_id: "missing",
-            ..
-        })
-    ));
-    assert!(matches!(
-        registry.register_model(&REPEATED),
-        Err(RegistrationError::DuplicateProfileReference {
-            profile_id: "shared",
-            ..
-        })
-    ));
+        decode: VendorA::decode,
+    }];
+    static BOTH_VENDORS: [&[RfProfileDefinition]; 2] = [&PROFILES, &VENDOR_PROFILES];
+    let registry = TestRegistry::new(&BOTH_VENDORS, &VENDOR_MODELS).unwrap();
+    assert_eq!(registry.profiles().count(), 3);
     assert_eq!(
-        registry.register_model(&BOTH_PROFILES),
-        Err(RegistrationError::ProfileModelCapacityExceeded {
-            profile_id: "other",
-            capacity: 1
-        })
+        registry
+            .select_profile("vendor-profile")
+            .unwrap()
+            .models()
+            .count(),
+        1
     );
-    assert_eq!(registry.models().count(), 1);
     assert_eq!(
         registry.select_profile("shared").unwrap().models().count(),
         0
     );
-    assert_eq!(
-        registry.select_profile("other").unwrap().models().count(),
-        1
-    );
-    registry.register_model(&MODELS[0]).unwrap();
-    assert_eq!(
-        registry.select_profile("shared").unwrap().models().count(),
-        1
-    );
-}
-
-#[test]
-fn registration_reports_capacity_without_mutating_the_registry() {
-    let mut registry = Registry::<SensorData, 1, 1, 2>::new();
-    registry.register_profile(&PROFILES[0]).unwrap();
-    assert_eq!(
-        registry.register_profile(&PROFILES[1]),
-        Err(RegistrationError::ProfileCapacityExceeded { capacity: 1 })
-    );
-    assert_eq!(
-        registry.register_profile(&PROFILES[0]),
-        Err(RegistrationError::DuplicateProfile { id: "shared" })
-    );
-    registry.register_model(&MODELS[0]).unwrap();
-    assert_eq!(
-        registry.register_model(&MODELS[1]),
-        Err(RegistrationError::ModelCapacityExceeded { capacity: 1 })
-    );
-    assert_eq!(registry.profiles().count(), 1);
-    assert_eq!(registry.models().count(), 1);
-    assert_eq!(
-        registry.select_profile("shared").unwrap().models().count(),
-        1
-    );
-
-    let mut empty = Registry::<SensorData, 0, 0, 0>::new();
-    assert_eq!(
-        empty.register_profile(&PROFILES[0]),
-        Err(RegistrationError::ProfileCapacityExceeded { capacity: 0 })
-    );
-
-    let mut no_links = Registry::<SensorData, 1, 1, 0>::new();
-    no_links.register_profile(&PROFILES[0]).unwrap();
-    assert_eq!(
-        no_links.register_model(&MODELS[0]),
-        Err(RegistrationError::ProfileModelCapacityExceeded {
-            profile_id: "shared",
-            capacity: 0
-        })
-    );
-    assert_eq!(no_links.models().count(), 0);
 }

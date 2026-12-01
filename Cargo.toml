@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [workspace]
-members = ["crates/rf-receiver", "crates/rf-sensor", "crates/rf-ecowitt", "crates/improv-wifi-embedded", "crates/sequential-storage-secure", "crates/esp32-efuse-keys"]
+members = ["crates/rf-receiver", "crates/rf-sensor", "crates/rf-ecowitt", "crates/improv-wifi-embedded", "crates/esphome-api-embedded", "crates/sequential-storage-secure", "crates/esp32-efuse-keys"]
 resolver = "3"
 
 [features]
@@ -22,9 +22,11 @@ ws90-920 = []
 display-interface = "0.5"
 crc = "3"
 embedded-hal = "1"
+embedded-hal-async = "1"
 embedded-storage-async = "0.4"
 embedded-graphics = "0.8"
 embassy-futures = "0.1"
+esphome-api-embedded = { path = "crates/esphome-api-embedded" }
 heapless = "0.9"
 improv-wifi-embedded = { path = "crates/improv-wifi-embedded" }
 postcard = { version = "1", default-features = false }
@@ -40,9 +42,12 @@ zeroize = { version = "1", default-features = false }
 display-interface-spi = "0.5"
 embassy-embedded-hal = "0.6"
 embassy-executor = "0.10"
-embassy-net = { version = "0.8", features = ["dhcpv4", "dhcpv4-hostname", "medium-ethernet"] }
+embassy-net = { version = "0.9", features = ["dhcpv4", "dhcpv4-hostname", "medium-ethernet", "tcp", "udp", "multicast"] }
 embassy-sync = "0.8"
 embassy-time = "0.5"
+edge-mdns = { version = "0.9", default-features = false, features = ["io"] }
+edge-nal = { version = "0.7", default-features = false }
+edge-nal-embassy = { version = "0.9", default-features = false, features = ["proto-ipv4", "medium-ethernet", "udp", "multicast"] }
 esp-alloc = { version = "0.11", features = ["esp32c6"] }
 esp-backtrace = { version = "0.20", features = ["esp32c6", "panic-handler", "println"] }
 esp-bootloader-esp-idf = { version = "0.6", features = ["esp32c6"] }
@@ -65,6 +70,9 @@ bench = false
 [profile.release]
 opt-level = "s"
 debug = 2
+
+[profile.dev.package.esp-hal]
+opt-level = 3
 
 [profile.dev.package.esp-radio]
 opt-level = 3

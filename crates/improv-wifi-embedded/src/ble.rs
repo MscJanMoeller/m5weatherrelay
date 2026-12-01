@@ -541,10 +541,10 @@ async fn handle_request<P: PacketPool, H: Handler>(
                 provisioner.connection_failed(Instant::now().as_millis());
                 return Ok(Some(err));
             }
-            return Ok(None);
+            Ok(None)
         }
         Request::Identify if capabilities & CAPABILITY_IDENTIFY != 0 => {
-            return Ok(handler.identify().err());
+            Ok(handler.identify().err())
         }
         Request::DeviceInfo if capabilities & CAPABILITY_DEVICE_INFO != 0 => {
             let (firmware, version, hardware) = handler.device_info();
@@ -555,8 +555,8 @@ async fn handle_request<P: PacketPool, H: Handler>(
                 &mut buffer,
             );
             match result {
-                Ok(result) => return send_result(server, connection, handler, result).await,
-                Err(_) => return Ok(Some(RpcError::Unknown)),
+                Ok(result) => send_result(server, connection, handler, result).await,
+                Err(_) => Ok(Some(RpcError::Unknown)),
             }
         }
         Request::ScanWifi if capabilities & CAPABILITY_SCAN != 0 => {
@@ -567,7 +567,7 @@ async fn handle_request<P: PacketPool, H: Handler>(
             };
             networks
                 .as_mut_slice()
-                .sort_unstable_by(|a, b| b.rssi.cmp(&a.rssi));
+                .sort_unstable_by_key(|network| core::cmp::Reverse(network.rssi));
             let att_mtu = connection.raw().att_mtu();
             let limit = usize::from(att_mtu).saturating_sub(3).min(MAX_RPC_LEN);
             let (length, included, truncated) = match encode_networks(&networks, limit, &mut buffer)
@@ -597,21 +597,21 @@ async fn handle_request<P: PacketPool, H: Handler>(
                     notifications_enabled,
                 });
             }
-            return Ok(result);
+            Ok(result)
         }
         Request::GetHostname if capabilities & CAPABILITY_HOSTNAME != 0 => {
             let name = handler.hostname();
-            return match encode_rpc_response(Command::Hostname, &[name.as_str()], &mut buffer) {
+            match encode_rpc_response(Command::Hostname, &[name.as_str()], &mut buffer) {
                 Ok(result) => send_result(server, connection, handler, result).await,
                 Err(_) => Ok(Some(RpcError::Unknown)),
-            };
+            }
         }
         Request::GetDeviceName if capabilities & CAPABILITY_HOSTNAME != 0 => {
             let name = handler.device_name();
-            return match encode_rpc_response(Command::DeviceName, &[name.as_str()], &mut buffer) {
+            match encode_rpc_response(Command::DeviceName, &[name.as_str()], &mut buffer) {
                 Ok(result) => send_result(server, connection, handler, result).await,
                 Err(_) => Ok(Some(RpcError::Unknown)),
-            };
+            }
         }
         Request::SetHostname(name) if capabilities & CAPABILITY_HOSTNAME != 0 => {
             let result = encode_rpc_response(Command::Hostname, &[name.as_str()], &mut buffer);
@@ -626,7 +626,7 @@ async fn handle_request<P: PacketPool, H: Handler>(
                 return Ok(Some(error));
             }
             provisioner.renew_authorization(Instant::now().as_millis());
-            return send_result(server, connection, handler, result).await;
+            send_result(server, connection, handler, result).await
         }
         Request::SetDeviceName(name) if capabilities & CAPABILITY_HOSTNAME != 0 => {
             let result = encode_rpc_response(Command::DeviceName, &[name.as_str()], &mut buffer);
@@ -641,10 +641,10 @@ async fn handle_request<P: PacketPool, H: Handler>(
                 return Ok(Some(error));
             }
             provisioner.renew_authorization(Instant::now().as_millis());
-            return send_result(server, connection, handler, result).await;
+            send_result(server, connection, handler, result).await
         }
-        _ => return Ok(Some(RpcError::UnknownCommand)),
-    };
+        _ => Ok(Some(RpcError::UnknownCommand)),
+    }
 }
 
 fn encode_networks(

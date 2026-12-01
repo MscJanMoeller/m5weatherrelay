@@ -36,7 +36,7 @@ fn fingerprint_matches(fingerprint: &[u8], expected: &[u8]) -> bool {
     expected.len() == fingerprint.len() * 2
         && fingerprint
             .iter()
-            .zip(expected.chunks_exact(2))
+            .zip(expected.as_chunks::<2>().0)
             .all(|(&byte, pair)| {
                 pair[0] == HEX[usize::from(byte >> 4)] && pair[1] == HEX[usize::from(byte & 0x0f)]
             })
@@ -74,12 +74,12 @@ pub(crate) fn run(hmac: esp_hal::peripherals::HMAC<'_>, fallback: Option<&str>) 
     let message = [b'T'; 128];
     for (length, reference) in LENGTHS
         .into_iter()
-        .zip(expected.as_bytes().chunks_exact(64))
+        .zip(expected.as_bytes().as_chunks::<64>().0)
     {
         let mut output = Zeroizing::new([0; 32]);
         match key.derive_key(&message[..length], &mut output) {
             Ok(()) => {
-                let fingerprint = Sha256::digest(&*output);
+                let fingerprint = Sha256::digest(*output);
                 let result = if fingerprint_matches(&fingerprint, reference) {
                     "PASS"
                 } else {

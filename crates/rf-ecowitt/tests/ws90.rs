@@ -1,5 +1,8 @@
-use rf_ecowitt::{SensorData, ws90};
-use rf_sensor::model::{DeviceId, Measurement, MeasurementKind, MeasurementValue, Sample};
+use rf_ecowitt::{Ws90, ws90};
+use rf_sensor::model::{
+    Attribute, AttributeKind, AttributeValue, DeviceId, Measurement, MeasurementKind,
+    MeasurementValue, Sample,
+};
 use rf_sensor::{
     DecodeError, Decoded, Decoder, DispatchError, InvalidReason, Registry, SensorModelKey,
 };
@@ -36,8 +39,10 @@ const FIRMWARE_CAPTURES: [[u8; ws90::RADIO_LEN]; 3] = [
     ],
 ];
 
-fn registry() -> Registry<SensorData, 4, 1, 1> {
-    Registry::from_definitions(&rf_ecowitt::profiles::RF_PROFILES, &rf_ecowitt::MODELS).unwrap()
+static PROFILE_LISTS: [&[rf_sensor::RfProfileDefinition]; 1] = [&rf_ecowitt::profiles::RF_PROFILES];
+
+fn registry() -> Registry<ws90::SensorData> {
+    Registry::new(&PROFILE_LISTS, &rf_ecowitt::MODELS).unwrap()
 }
 
 #[test]
@@ -61,7 +66,7 @@ fn decodes_firmware_capture_values() {
                 model_id: rf_ecowitt::WS90_MODEL_ID,
             }
         );
-        let SensorData::Ws90(data) = decoded.data;
+        let data = decoded.data;
         assert_eq!(data.id, 70508);
         assert_eq!(data.light_lux, Some(0));
         assert_eq!(data.battery_mv, 2380);
@@ -76,34 +81,10 @@ fn decodes_firmware_capture_values() {
         assert_eq!(data.rain_total_tenths_mm, 0);
         assert!(!data.rain_started);
         assert_eq!(data.supercap_tenths_v, 8);
-        assert_eq!(data.firmware_raw, 160);
+        assert_eq!(data.firmware.raw(), 160);
         assert_eq!(data.raw_core, packet[..ws90::CORE_LEN]);
         assert_eq!(data.extension, Some(extension));
         assert_eq!(data.integrity, ws90::Integrity::ExtendedRecord);
-    }
-}
-
-#[test]
-fn vendor_and_model_decoders_agree_for_ws90_inputs() {
-    let mut radio = [0; ws90::RADIO_LEN];
-    radio[..CAPTURE.len()].copy_from_slice(&CAPTURE);
-    let mut corrupt = radio;
-    corrupt[30] ^= 1;
-    let mut unrelated = radio;
-    unrelated[0] = 0x80;
-    for payload in [
-        &[][..],
-        &CAPTURE[..ws90::CORE_LEN],
-        &CAPTURE[..],
-        &radio[..],
-        &corrupt[..],
-        &unrelated[..],
-        &[ws90::FAMILY][..],
-    ] {
-        assert_eq!(
-            rf_ecowitt::Decoder.decode(payload),
-            (rf_ecowitt::WS90_MODEL.decode)(payload)
-        );
     }
 }
 
@@ -183,9 +164,27 @@ fn projects_capture_with_stable_identity_capabilities_and_units() {
     }
     let mut attributes = Vec::new();
     data.for_each_attribute(&mut |attribute| attributes.push(attribute));
-    assert!(attributes.is_empty());
-    let vendor_data = SensorData::Ws90(data);
-    assert_eq!(measurements(&vendor_data), projected);
+    assert_eq!(
+        attributes,
+        [Attribute {
+            kind: AttributeKind::FirmwareVersion,
+            value: AttributeValue::Text("1.6.0"),
+        }]
+    );
+}
+
+#[test]
+fn firmware_text_reads_the_byte_as_major_minor_patch_digits() {
+    for (raw, text) in [
+        (0, "0.0.0"),
+        (7, "0.0.7"),
+        (10, "0.1.0"),
+        (160, "1.6.0"),
+        (255, "2.5.5"),
+    ] {
+        let firmware = ws90::FirmwareVersion::from_raw(raw);
+        assert_eq!((firmware.raw(), firmware.as_str()), (raw, text));
+    }
 }
 
 #[test]
@@ -262,10 +261,7 @@ fn decodes_captured_record_and_padded_radio_packet() {
     radio[..CAPTURE.len()].copy_from_slice(&CAPTURE);
     let record = ws90::decode(&CAPTURE).unwrap();
     assert_eq!(ws90::decode(&radio), Ok(record.clone()));
-    assert_eq!(
-        rf_ecowitt::Decoder.decode(&radio),
-        Ok(SensorData::Ws90(record.clone()))
-    );
+    assert_eq!(Ws90::decode(&radio), Ok(record.clone()));
     let registry = registry();
     let profile = registry
         .select_profile(rf_ecowitt::profiles::WS90_868_ID)
@@ -277,7 +273,8 @@ fn decodes_captured_record_and_padded_radio_packet() {
                 vendor: "Ecowitt",
                 model_id: "ws90"
             },
-            data: SensorData::Ws90(record.clone()),
+            capabilities: &ws90::MEASUREMENT_CAPABILITIES,
+            data: record.clone(),
         })
     );
     assert_eq!(record.integrity, ws90::Integrity::ExtendedRecord);
@@ -294,7 +291,7 @@ fn decodes_captured_record_and_padded_radio_packet() {
     assert_eq!(record.rain_total_tenths_mm, 8);
     assert!(record.rain_started);
     assert_eq!(record.supercap_tenths_v, 21);
-    assert_eq!(record.firmware_raw, 0xa0);
+    assert_eq!(record.firmware.raw(), 0xa0);
     assert_eq!(record.raw_core, CAPTURE[..32]);
     assert_eq!(record.extension, Some([0x4c, 0xdd, 0x33, 0x57, 0x1f]));
 }
@@ -328,7 +325,7 @@ fn profile_dispatches_distinct_ws90_device_ids() {
                 model_id: "ws90"
             }
         );
-        let SensorData::Ws90(data) = decoded.data;
+        let data = decoded.data;
         assert_eq!(data.id, expected_id);
         assert_eq!(data.device().device, expected_id);
         assert_eq!(data.device().model, decoded.model);
@@ -382,13 +379,10 @@ fn registry_distinguishes_framing_unsupported_and_invalid_packets() {
 #[test]
 fn rejects_unknown_family_and_every_unsupported_length() {
     assert_eq!(
-        rf_ecowitt::Decoder.decode(&[]),
+        Ws90::decode(&[]),
         Err(DecodeError::Invalid(InvalidReason::EmptyPayload))
     );
-    assert_eq!(
-        rf_ecowitt::Decoder.decode(&[0x80]),
-        Err(DecodeError::Unsupported)
-    );
+    assert_eq!(Ws90::decode(&[0x80]), Err(DecodeError::Unsupported));
     let mut unknown = CAPTURE;
     unknown[0] = 0x80;
     assert_eq!(

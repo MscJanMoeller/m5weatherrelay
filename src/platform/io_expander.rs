@@ -1,18 +1,18 @@
+//! The Unit C6L's I/O expander, which wires up the radio front end and the user button.
+//!
+//! The RF service and the HMI service each reach it through their own `I2cDevice` on the
+//! shared I2C bus. The RF service is the only one that writes the output register.
+
 use embedded_hal::i2c::I2c;
-use rf_receiver::sx1262::{BoardConfig, RegulatorMode, TcxoVoltage};
 
-const IO_EXPANDER_ADDRESS: u8 = 0x43;
-const IO_EXPANDER_ID: u8 = 0x01;
-
-/// The Unit C6L's radio is clocked by a 3 V TCXO and has no DC-DC inductor.
-pub const RADIO_BOARD: BoardConfig = BoardConfig {
-    tcxo: Some(TcxoVoltage::V3_0),
-    regulator: RegulatorMode::LdoOnly,
-};
+const ADDRESS: u8 = 0x43;
+const ID_REGISTER: u8 = 0x01;
+const OUTPUT_REGISTER: u8 = 0x05;
+const INPUT_REGISTER: u8 = 0x0f;
 
 // M5Unified's Unit C6L defaults: radio out of reset, RF switch and LNA off.
-const IO_EXPANDER_CONFIG: [(u8, u8); 7] = [
-    (0x05, 0b1000_0000),
+const DEFAULT_CONFIGURATION: [(u8, u8); 7] = [
+    (OUTPUT_REGISTER, 0b1000_0000),
     (0x07, 0b0001_1100),
     (0x03, 0b1110_0000),
     (0x0d, 0b1100_0011),
@@ -21,44 +21,63 @@ const IO_EXPANDER_CONFIG: [(u8, u8); 7] = [
     (0x11, 0b1111_1100),
 ];
 
+/// What the radio front end is switched to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadioFrontEnd {
+    /// The radio is held in reset.
+    Reset,
+    /// The radio is out of reset, with the RF switch and the LNA off.
+    Standby,
+    /// The radio is out of reset and its antenna path is open for receiving.
+    Receive,
+}
+
+impl RadioFrontEnd {
+    /// The expander's output bits for this state: the radio reset line released in bit 7,
+    /// and the RF switch and the LNA enabled in bits 6 and 5.
+    const fn output_bits(self) -> u8 {
+        match self {
+            Self::Reset => 0,
+            Self::Standby => 0x80,
+            Self::Receive => 0xe0,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum InitError<E> {
     I2c(E),
     InvalidExpanderId,
 }
 
-pub fn init_io_expander<I: I2c>(i2c: &mut I) -> Result<(), InitError<I::Error>> {
+pub fn init<I: I2c>(i2c: &mut I) -> Result<(), InitError<I::Error>> {
     let mut id = [0];
-    i2c.write_read(IO_EXPANDER_ADDRESS, &[IO_EXPANDER_ID], &mut id)
+    i2c.write_read(ADDRESS, &[ID_REGISTER], &mut id)
         .map_err(InitError::I2c)?;
     if id[0] == 0 {
         return Err(InitError::InvalidExpanderId);
     }
 
-    for (register, value) in IO_EXPANDER_CONFIG {
-        i2c.write(IO_EXPANDER_ADDRESS, &[register, value])
+    for (register, value) in DEFAULT_CONFIGURATION {
+        i2c.write(ADDRESS, &[register, value])
             .map_err(InitError::I2c)?;
     }
     Ok(())
 }
 
-pub fn set_radio_front_end<I: I2c>(
-    i2c: &mut I,
-    reset_released: bool,
-    receive_enabled: bool,
-) -> Result<(), I::Error> {
+/// Switches the radio front end and leaves the other output pins as they are.
+pub fn switch_radio_front_end<I: I2c>(i2c: &mut I, state: RadioFrontEnd) -> Result<(), I::Error> {
     let mut output = [0];
-    i2c.write_read(IO_EXPANDER_ADDRESS, &[0x05], &mut output)?;
-    let radio_bits = (u8::from(reset_released) << 7) | (u8::from(receive_enabled) * 0x60);
+    i2c.write_read(ADDRESS, &[OUTPUT_REGISTER], &mut output)?;
     i2c.write(
-        IO_EXPANDER_ADDRESS,
-        &[0x05, (output[0] & !0xe0) | radio_bits],
+        ADDRESS,
+        &[OUTPUT_REGISTER, (output[0] & !0xe0) | state.output_bits()],
     )
 }
 
 pub fn button_pressed<I: I2c>(i2c: &mut I) -> Result<bool, I::Error> {
     let mut input = [0];
-    i2c.write_read(IO_EXPANDER_ADDRESS, &[0x0f], &mut input)?;
+    i2c.write_read(ADDRESS, &[INPUT_REGISTER], &mut input)?;
     Ok(input[0] & 1 == 0)
 }
 
@@ -88,16 +107,16 @@ mod tests {
             address: u8,
             operations: &mut [Operation<'_>],
         ) -> Result<(), Self::Error> {
-            assert_eq!(address, IO_EXPANDER_ADDRESS);
+            assert_eq!(address, ADDRESS);
             match operations {
                 [Operation::Write(register), Operation::Read(data)] => {
                     if self.fail_read {
                         return Err(ErrorKind::Other);
                     }
                     data[0] = match *register {
-                        [IO_EXPANDER_ID] => self.id,
-                        [0x05] => self.output,
-                        [0x0f] => self.input,
+                        [ID_REGISTER] => self.id,
+                        [OUTPUT_REGISTER] => self.output,
+                        [INPUT_REGISTER] => self.input,
                         _ => panic!("unexpected register"),
                     };
                 }
@@ -106,7 +125,7 @@ mod tests {
                         return Err(ErrorKind::Other);
                     }
                     self.writes.push((bytes[0], bytes[1]));
-                    if bytes[0] == 0x05 {
+                    if bytes[0] == OUTPUT_REGISTER {
                         self.output = bytes[1];
                     }
                 }
@@ -122,7 +141,7 @@ mod tests {
             id: 1,
             ..Default::default()
         };
-        assert_eq!(init_io_expander(&mut i2c), Ok(()));
+        assert_eq!(init(&mut i2c), Ok(()));
         assert_eq!(
             i2c.writes,
             [
@@ -140,10 +159,7 @@ mod tests {
     #[test]
     fn rejects_zero_id_without_writing() {
         let mut i2c = MockI2c::default();
-        assert_eq!(
-            init_io_expander(&mut i2c),
-            Err(InitError::InvalidExpanderId)
-        );
+        assert_eq!(init(&mut i2c), Err(InitError::InvalidExpanderId));
         assert!(i2c.writes.is_empty());
     }
 
@@ -153,38 +169,33 @@ mod tests {
             fail_read: true,
             ..Default::default()
         };
-        assert_eq!(
-            init_io_expander(&mut i2c),
-            Err(InitError::I2c(ErrorKind::Other))
-        );
+        assert_eq!(init(&mut i2c), Err(InitError::I2c(ErrorKind::Other)));
         assert!(i2c.writes.is_empty());
     }
 
     #[test]
-    fn stops_on_write_error() {
-        for index in 0..IO_EXPANDER_CONFIG.len() {
+    fn expander_initialization_stops_at_each_write_error() {
+        for index in 0..DEFAULT_CONFIGURATION.len() {
             let mut i2c = MockI2c {
                 id: 1,
                 fail_write_at: Some(index),
                 ..Default::default()
             };
-            assert_eq!(
-                init_io_expander(&mut i2c),
-                Err(InitError::I2c(ErrorKind::Other))
-            );
-            assert_eq!(i2c.writes, IO_EXPANDER_CONFIG[..index]);
+            assert_eq!(init(&mut i2c), Err(InitError::I2c(ErrorKind::Other)));
+            assert_eq!(i2c.writes, DEFAULT_CONFIGURATION[..index]);
         }
     }
 
     #[test]
-    fn sets_radio_reset_and_receive_controls_without_changing_other_pins() {
+    fn switches_radio_front_end_without_changing_other_pins() {
         let mut i2c = MockI2c {
             output: 0x1b,
             ..Default::default()
         };
-        set_radio_front_end(&mut i2c, false, false).unwrap();
-        set_radio_front_end(&mut i2c, true, true).unwrap();
-        assert_eq!(i2c.writes, [(0x05, 0x1b), (0x05, 0xfb)]);
+        switch_radio_front_end(&mut i2c, RadioFrontEnd::Reset).unwrap();
+        switch_radio_front_end(&mut i2c, RadioFrontEnd::Standby).unwrap();
+        switch_radio_front_end(&mut i2c, RadioFrontEnd::Receive).unwrap();
+        assert_eq!(i2c.writes, [(0x05, 0x1b), (0x05, 0x9b), (0x05, 0xfb)]);
     }
 
     #[test]
@@ -194,14 +205,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            set_radio_front_end(&mut i2c, true, true),
+            switch_radio_front_end(&mut i2c, RadioFrontEnd::Receive),
             Err(ErrorKind::Other)
         );
         assert!(i2c.writes.is_empty());
         i2c.fail_read = false;
         i2c.fail_write_at = Some(0);
         assert_eq!(
-            set_radio_front_end(&mut i2c, true, true),
+            switch_radio_front_end(&mut i2c, RadioFrontEnd::Receive),
             Err(ErrorKind::Other)
         );
     }
@@ -217,16 +228,5 @@ mod tests {
         assert_eq!(button_pressed(&mut i2c), Ok(true));
         i2c.fail_read = true;
         assert_eq!(button_pressed(&mut i2c), Err(ErrorKind::Other));
-    }
-
-    #[test]
-    fn radio_board_has_the_unit_c6l_tcxo_and_regulator() {
-        assert!(matches!(
-            RADIO_BOARD,
-            BoardConfig {
-                tcxo: Some(TcxoVoltage::V3_0),
-                regulator: RegulatorMode::LdoOnly,
-            }
-        ));
     }
 }

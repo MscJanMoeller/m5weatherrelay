@@ -4,7 +4,9 @@
 
 use rf_sensor::{
     SensorModelKey,
-    model::{Attribute, DeviceId, Measurement, MeasurementKind, Sample},
+    model::{
+        Attribute, AttributeKind, AttributeValue, DeviceId, Measurement, MeasurementKind, Sample,
+    },
 };
 
 pub const FAMILY: u8 = 0x90;
@@ -29,6 +31,35 @@ pub enum Error {
     NonzeroPadding { offset: usize, value: u8 },
 }
 
+/// The firmware byte with its dotted version text.
+///
+/// The byte is read as three decimal digits, major.minor.patch. That encoding
+/// is only confirmed for 160 = 1.6.0. The text is stored inline so an
+/// attribute can borrow it from the sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirmwareVersion {
+    raw: u8,
+    text: [u8; 5],
+}
+
+impl FirmwareVersion {
+    pub fn from_raw(raw: u8) -> Self {
+        let digit = |value: u8| b'0' + value % 10;
+        Self {
+            raw,
+            text: [digit(raw / 100), b'.', digit(raw / 10), b'.', digit(raw)],
+        }
+    }
+
+    pub fn raw(&self) -> u8 {
+        self.raw
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.text).unwrap_or_default()
+    }
+}
+
 /// Validated values; units are encoded in field names to avoid floating point.
 /// Missing measurements carry the protocol's invalid sentinel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +80,7 @@ pub struct SensorData {
     pub rain_total_tenths_mm: u16,
     pub rain_started: bool,
     pub supercap_tenths_v: u8,
-    pub firmware_raw: u8,
+    pub firmware: FirmwareVersion,
     /// The entire validated core, including unknown fields and its trailer.
     pub raw_core: [u8; CORE_LEN],
     /// Uninterpreted extension; only present when its trailer was validated.
@@ -137,7 +168,12 @@ impl Sample for SensorData {
         );
     }
 
-    fn for_each_attribute<'a>(&'a self, _f: &mut impl FnMut(Attribute<'a>)) {}
+    fn for_each_attribute<'a>(&'a self, f: &mut impl FnMut(Attribute<'a>)) {
+        f(Attribute {
+            kind: AttributeKind::FirmwareVersion,
+            value: AttributeValue::Text(self.firmware.as_str()),
+        });
+    }
 }
 
 /// Decode exactly a 32-byte core, 39-byte record, or padded 64-byte RF payload.
@@ -195,7 +231,7 @@ pub fn decode(payload: &[u8]) -> Result<SensorData, Error> {
         rain_total_tenths_mm: be16(19),
         rain_started: payload[16] & 0x10 != 0,
         supercap_tenths_v: payload[21] & 0x3f,
-        firmware_raw: payload[29],
+        firmware: FirmwareVersion::from_raw(payload[29]),
         raw_core,
         extension,
         integrity,

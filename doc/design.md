@@ -5,10 +5,12 @@ successful WS90 reception and decoding with the firmware on hardware; the
 reported log did not specify the regional profile or independently verify
 measurement accuracy. The user has also confirmed the HMI works on hardware.
 Wi-Fi and Improv BLE provisioning are implemented but not yet validated on
-hardware. Exposing measurements to Home Assistant is planned; the ESPHome
-Native API is not implemented yet.
+hardware. The measurements are exposed to Home Assistant through the ESPHome
+Native API with mDNS discovery. That is tested on a host against the Python
+`aioesphomeapi` client that Home Assistant uses, but not yet on hardware or
+against a running Home Assistant.
 
-## Architecture and planned integrations
+## Architecture and integrations
 - Hardware: M5Stack Unit C6L, ESP32-C6, onboard SX1262 radio, OLED, RGB LED and buzzer. Consider both the 433 MHz and 868/915 MHz radio variants; select a sensor profile compatible with the board's RF matching and antenna.
 - Runtime: Embassy async executor and synchronization.
 - HAL: `esp-hal`.
@@ -17,46 +19,170 @@ Native API is not implemented yet.
 - Radio: SX1262 via SPI for receiving Ecowitt RF transmissions.
 - SX1262 driver: reuse a local `sx1262` feature branch; upstream fixes and pin
   a published revision before sharing builds.
-- SPI sharing: Embassy shared-bus abstractions for safe access by SX1262 and OLED.
+- SPI and I2C sharing: Embassy shared-bus abstractions for safe access by SX1262 and OLED (SPI) and by the radio front end and the button (I2C, through the I/O expander).
 - RF protocol: Pure Rust vendor-specific packet parsing, validation, checksum handling and measurement decoding, initially WS90.
 - Packet parsing: Dedicated bit-level parsing for Ecowitt RF packets.
-- Planned Home Assistant integration: implement the ESPHome Native API directly in Rust. No MQTT broker and no custom Home Assistant integration.
-- Networking: Embassy DHCP/IPv4; the ESPHome API TCP server is planned.
-- Planned Protocol Buffers: "prost" for ESPHome Native API message encoding and decoding.
-- Planned encryption: Noise protocol implementation compatible with ESPHome Native API.
-- Planned network discovery: mDNS/DNS-SD advertisement compatible with Home Assistant's built-in ESPHome integration.
-- Provisioning: Improv BLE with a physical authorization window. This does not
-  provide ESPHome entities and its BLE credential transfer is not encrypted.
+- Home Assistant integration: the ESPHome Native API implemented directly in Rust. No MQTT broker and no custom Home Assistant integration.
+- Networking: Embassy DHCP/IPv4 and a TCP server for the API.
+- Protocol Buffers: `femtopb` for the ESPHome Native API messages.
+- Encryption: a hand-written Noise (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) handshake and transport on RustCrypto primitives, as ESPHome uses. Its tests include a client built on `snow`, an independent implementation.
+- Network discovery: `edge-mdns` advertises `_esphomelib._tcp`, as Home Assistant's built-in ESPHome integration expects, with the `mac` property it needs.
+- Provisioning: Improv BLE with a physical authorization window. It provisions
+  Wi-Fi only; its BLE credential transfer is not encrypted.
 
 
 ### Software design
 
 Current components:
-- "config" — firmware-specific selection of an RF receive profile.
-- "sensor_registry" — application-owned registry, combined vendor result types and decoder adapters.
+- "rf" — `services/rf/sensors.rs` is the application-owned registry (`sensor_registry!` declares the enabled decoders and vendor profile lists, and generates the typed `SensorData` enum and model definitions; the module also selects the `ws90-*` receive profile).
 - "rf-receiver" — standalone async `no_std` receiver crate; chip-specific drivers.
-- "rf-sensor" — `no_std` chip-neutral FSK settings, decoder interface and allocation-free registry.
-- "rf-ecowitt" — Ecowitt family dispatch, WS90 packet validation, raw/physical measurements and regional radio profiles. WS80 and WS85 are candidates, not yet implemented.
-- "hardware" — Unit C6L I/O expander and RF board configuration.
-- "display" — OLED rotation and HMI rendering.
-- "hmi" — volatile sensor snapshots, screen selection and button handling.
+- "rf-sensor" — `no_std` chip-neutral FSK settings, the `Decoder` trait vendor crates implement per model, and the allocation-free registry that owns dispatch.
+- "rf-ecowitt" — Ecowitt `Ws90` decoder (family check, WS90 packet validation), raw/physical measurements and regional radio profiles. WS80 and WS85 are candidates, not yet implemented.
+- "platform" — the chip- and board-level building blocks the services use: flash
+  partition-table access, the eFuse HMAC and entropy adapters, the types of the
+  shared SPI and I2C buses, and `platform::io_expander`, the register access of the
+  Unit C6L's I/O expander (PI4IOE5V6408). The expander is not a service: it only
+  wires the radio's front end and the button, so the RF service switches the front
+  end and the HMI service reads the button, each through its own `I2cDevice` on
+  the shared I2C bus. `main` initializes the expander before any service runs, and
+  the RF service is the only one that writes its output register.
+- "measurements" — `rf::Measurements` (in `services/rf/measurements.rs`), the latest validated snapshot
+  of each sensor (up to 16 devices, a reserved slot and the alias `01` for the
+  home sensor), with freshness and staleness, and a generation counter that
+  advances with every accepted update. The RF service owns it and publishes a
+  clone after every accepted update; the HMI and the Home Assistant API read
+  the snapshots. It knows nothing about screens or protocols.
+- "entities" — `services/esphome/entities.rs`, the mapping from `measurements`
+  to the entities Home Assistant
+  sees (`MeasurementEntities`, an `esphome_api_embedded::Entities`). One entity
+  per capability of each device, in discovery order. Its name is the model, the
+  device ID and the kind; its key is an FNV-1a hash of vendor, model, device ID
+  and a fixed kind code, so keys survive restarts and re-ordering. The kind
+  codes, units, device classes and state classes are pinned by tests; never
+  renumber a code. Missing and stale values are reported as unavailable.
+- "hmi" — the front-panel controller (`hmi::Controller`, in `hmi/controller.rs`), organized as
+  events in, view out. `hmi::Event` is everything the other services can tell
+  the panel (storage state, setup state, Wi-Fi link, find-me, reset result);
+  `Controller::handle` and `Controller::tick` are pure state transitions, `Controller::screen` is the
+  view, and `tick` returns a `hmi::Command` (authorize setup, reset settings)
+  for the service to carry out. `hmi::button` holds the press timing and the
+  short, long, setup and reset gestures, `hmi::overlay` the system status
+  (reset, setup, storage, find-me, Wi-Fi) that overlays the sensor screen as
+  the OLED banner, and `hmi::display` the OLED rotation and rendering. The
+  controller reads `measurements` but never writes it, and it does no I/O, so
+  the whole flow is host-tested.
 - "improv-wifi-embedded" — a `no_std` Improv RPC parser and state
   machine, with an optional `trouble-host` BLE advertisement and GATT service.
-- "improv_ble" — application adapter for authorization, Wi-Fi results and HMI
-  status; ESP-specific controller initialization remains in the firmware.
-- "network" — Wi-Fi connection management, scanning, DHCP and name updates.
-- "settings" — host-testable credential and two-slot plaintext name storage,
-  with an ESP32-C6 adapter for flash, HMAC and entropy.
-- "main" — board initialization, radio reception and concurrent task wiring.
+- "settings" — device settings and their persistence. `settings::DeviceNames`
+  holds the validated host name and device name, and `WifiCredentials` the
+  station credentials. `settings/record.rs` defines the encrypted records, key
+  selection, partition validation and reset; `settings/storage.rs` (firmware
+  only) is the `Storage` that uses the platform adapters for flash, HMAC and
+  entropy. The record layout is host-tested and pinned.
+- "services" — the firmware's long-running functionality, each an actor: one
+  Embassy task that owns its state and peripherals. A service is a folder under
+  `services/` that bundles everything about it: `resources` (the statically
+  allocated communication primitives), `handle` (the `Copy` public API that
+  wraps `&'static` references to them), `messages` (the typed messages),
+  `service` (the logic) and `task` (the `#[embassy_executor::task]` with the
+  service's `Hardware`). The service's `mod.rs` is its only public surface: its
+  submodules are private and it re-exports the handle, the types the handle
+  exchanges, `Resources`, `Hardware` and `task`, so other services and `main`
+  never reach into a service by file path. Services talk to each other only
+  through handles:
+  - `settings` — sole owner of flash and the HMAC peripheral and of the
+    `Storage`. Loads the settings at startup, serializes saves and confirmed
+    resets through a request/reply `Call`, and publishes the current
+    `DeviceNames`, the API key and the `StorageStatus` as `Watch`es. The API
+    key is replaced by compare-and-set, so a session that does not hold the
+    current key cannot replace it. `loaded_wifi` delivers the stored
+    credentials once.
+  - `rf` — owns the radio's chip select and pins on the shared SPI bus and the
+    radio's front end on the I/O expander,
+    dispatches packets through the registry and publishes the `Measurements`.
+  - `wifi` — owns the radio controller. `Service` steps through an explicit state
+    machine for connection attempts, retries, scan requests and submitted
+    credentials; it owns the policy. `wifi::wlan` performs the connect, scan
+    and link-loss operations, reporting its own errors and neutral scan results
+    (`AccessPoints`) rather than Improv types. The service starts when it is
+    given the stored credentials, publishes the link state and reports the
+    outcome of a submission. `wifi::network_task` runs the network stack.
+  - `improv` — owns Bluetooth and is the Improv BLE adapter: it asks `wifi`
+    to scan and to connect, `settings` for the device names, and publishes the
+    setup state and find-me requests. It is the only module that maps results
+    to Improv error codes and scan results to Improv networks and
+    authentication labels.
+  - `esphome` — serves the ESPHome Native API on TCP port 6053 with two
+    listeners, so a client can reconnect while its old connection is still
+    closing, and advertises `_esphomelib._tcp` (`esphome::discovery`) with the
+    host name and the `mac` and `friendly_name` properties. It announces again
+    when the device names or the IPv4 address change. Each connection has its
+    own `Session`, which it feeds with the received bytes and a view of
+    `measurements` through `entities`. It sends the states again whenever a new
+    snapshot arrives and every 30 seconds, as values expire without an update,
+    and closes connections that are silent for 90 seconds. A key that a client
+    sets is stored through `settings`, only if it passes the provisioning
+    rules below.
+  - `hmi` — owns the OLED and reads the button on the I/O expander once per frame. Feeds
+    the button and the other services' state to
+    `Controller`, draws the OLED when the screen changes and carries out the returned
+    `Command`. It only follows the other services; none depends on it.
 
-Planned components:
-- "sensors" — measurement state and sensor abstractions.
-- "network" — extend the current Wi-Fi stack with TCP and mDNS.
-- "esphome_api" — TCP framing, Protocol Buffers, Noise handshake, entity
-  registration and state updates.
+  The primitives follow what is communicated. A `Call` (a one-slot `Channel`
+  and a reply `Signal`) is a request with a reply; a `Watch` holds observable
+  state that several services may follow; a `Signal` is a notification or value
+  for one receiver; a `Channel` queues commands. Each service publishes a
+  `Ready` (a `Watch`) once its hardware and state are initialized. Three
+  resources are shared by design: the SPI bus of the radio and the OLED, which
+  uses `embassy_embedded_hal::shared_bus`, the I2C bus of the I/O expander, which
+  the radio and the HMI share the same way, and the `embassy-net` stack, a `Copy`
+  handle.
+- "esphome-api-embedded" — a standalone sans-IO `no_std` crate: framing,
+  Protocol Buffers messages, the Noise handshake and transport, and a `Session`
+  that turns received bytes into the frames to send. It lists entities and
+  reports their states through an `Entities` trait, owns no I/O and no
+  allocation, and is tested on a host, including against `snow` and the real
+  `aioesphomeapi`.
+- "main" — the composition root. It initializes the chip, creates the shared
+  buses (initializing the I/O expander on the I2C bus) and the network stack, constructs the handles, gives each service its
+  peripherals and the handles it uses, spawns the tasks and then starts the
+  Wi-Fi service once the settings are loaded. It holds no logic.
+
+The API has no password; Noise with a pre-shared key protects it once a key is
+stored. ESPHome's strictest setup is a static key and no runtime provisioning;
+this device cannot have one built in, so it follows ESPHome's runtime
+provisioning with these differences:
+
+- A device without a key is provisioning-only. It never serves entities or
+  states. Plaintext is limited to the hello, the device info, ping and
+  disconnect, plus an empty entity list. It cannot be dropped altogether:
+  Home Assistant reads the name over plaintext and asks for the device info and
+  the entity list together before it provisions a key; if the relay refused
+  plaintext, Home Assistant would ask the user for a key that does not exist
+  yet. A key is accepted only
+  over Noise with the all-zeros key, which hides it from passive sniffing, not
+  from an active attacker. An all-zeros key is refused.
+- Provisioning needs a physical gesture. Holding the button opens a 60 second
+  window, which the HMI opens for the Wi-Fi setup (`improv`) and the API
+  (`esphome`) alike. With the
+  window closed, the session answers the hello and then sends a
+  `DisconnectRequest` with the reason `PROVISIONING_CLOSED`, as ESPHome's
+  `provisioning:` window does; when it closes, unprovisioned sessions that are
+  still open are ended the same way. The `esphome` service decides: it calls
+  `Session::close_provisioning` when the window is closed and refuses a key
+  that arrives outside it; the `Session` carries out the disconnect.
+- A key that becomes active ends every session that started with a different
+  key, including the one that set it, once its response is sent. Once a key
+  exists, plaintext and all-zeros sessions never get beyond the handshake, and
+  only a client that has the key can replace it.
+- The key is cleared only by resetting the settings, which restarts the device
+  and so closes the window.
+
+Entities are listed once per connection. If a device appears afterwards, the
+session disconnects the client so that Home Assistant lists them again.
 
 The Wi-Fi and BLE stacks run alongside RF reception and the HMI rather than
-replacing them with a global device mode. Wi-Fi credentials use authenticated
+replacing them with a global device mode. Settings use authenticated
 encryption with a key derived from a pinned, externally provisioned eFuse key.
 Hardware flash encryption is not required. A missing key or storage error
 prevents persistence; recovery and rollback limitations still apply.
@@ -66,15 +192,14 @@ required.
 
 Keep radio reception, Ecowitt decoding, sensor state, networking and the ESPHome API independently testable.
 
-The registry stores unique, case-sensitive profile definitions independently of
-sensor models. Each `SensorModelKey` is `(vendor, model ID)`, distinct from the
+The registry validates unique, case-sensitive profile definitions and sensor
+models, which stay independent of each other. Each `SensorModelKey` is `(vendor, model ID)`, distinct from the
 device IDs sent by individual sensors. Each model explicitly lists compatible
-profile IDs. Register profiles before models: registration builds each profile's
-model links atomically, rejects invalid declarations and reports capacity
-exhaustion. The registry uses fixed capacities for profiles, models, and model
-links per profile, without heap allocation. `from_definitions` builds a
-registry from static declarations; individual registrations support composition
-from multiple vendors. Selecting an `RfProfile` provides the `FskSettings` for
+profile IDs. `Registry::new` borrows the vendors' static profile lists and the
+application's static model definitions, rejects invalid declarations once and
+keeps no state of its own, so it needs no capacities and no heap allocation. An
+`RfProfile` finds its models by filtering the model definitions on its ID.
+Selecting an `RfProfile` provides the `FskSettings` for
 the receiver and dispatches each post-sync payload to every associated model.
 A matching frequency alone does not establish compatibility; modulation,
 sync, framing, and receiver settings also matter.
@@ -83,23 +208,25 @@ The active profile checks the configured fixed payload length. Unrecognized
 packets, recognized invalid packets, and multiple valid decoders are reported
 separately. Its mandatory invalid-candidate callback exposes every validation
 error, even when another model succeeds or several models match. Multiple valid
-matches are ambiguous and are not published as one arbitrary model. Registration
+matches are ambiguous and are not published as one arbitrary model. Validation
 rejects duplicate profile or model keys and missing or duplicate model-profile
-references. Registry entries share a typed result; the application combines
-vendor data using enums and adapter functions. Registry decoders use the common
+references. Registry definitions share a typed result. The application registers
+decoders and profile lists with `sensor_registry!`, which generates a `SensorData`
+enum that preserves each decoder's concrete data type. A successful decode also
+returns the dispatched model's capabilities.
+Registry decoders use the common
 `DecodeError`: unsupported packets, per-decoder framing errors and recognized
 invalid packets remain distinct, with structured details for common failure
 types. Model identity is carried by the diagnostic callback. Vendor adapters
 convert model-specific errors at the registry boundary; direct WS90 decoding
-retains `ws90::Error`. `SensorModel::with_decoder` preserves vendor-supplied
-metadata when adapting data types. Vendor crates
+retains `ws90::Error`. Vendor crates
 provide their profile definitions and models, not the application registry.
 Register a shared profile definition once and associate models with it only
 after verifying their RF settings and framing. Neither vendor crates nor
 `rf-sensor` depend on radio drivers.
 
-Each model declares unique static measurement capabilities through its registry
-entry; registration rejects duplicates without changing the registry. A `Sample`
+Each model declares unique static measurement capabilities through its
+definition; validation rejects duplicates. A `Sample`
 exposes a complete snapshot of the available measurements using a shared kind
 for numeric and binary values. Kinds fix the canonical unit (`Unit::None` when
 unitless) and separately classify the value as numeric or binary. Checked
@@ -114,9 +241,11 @@ transmitted IDs can collide or change on re-pairing.
 
 The WS90 projection reports the sensor's rain-detection bit and uncorrected
 accumulated-rain counter. It does not infer a rate, reset, or rollover policy.
-The firmware byte and pressure remain protocol-specific until their
-interpretation is established. ESPHome/HA device classes, statistics policies,
-entity registration and value validation belong to the future mapping layer.
+The firmware byte is exposed only as a `FirmwareVersion` attribute read as
+major.minor.patch digits (confirmed only for 160 = 1.6.0), and pressure remains
+protocol-specific, until their interpretation is established. ESPHome/HA device
+classes, state classes, units and entity naming are decided in `entities`, not
+by the decoders.
 
 The receiver must be configured with the selected profile before decoding.
 The SX1262 receiver currently accepts one fixed packet length per profile. A
@@ -128,6 +257,13 @@ RF-envelope and profile compatibility validation before association.
 - Maximize open-source Rust dependencies; avoid ESP-IDF where practical.
 - Prefer "no_std"-compatible libraries where practical.
 - Use Embassy asynchronous tasks and synchronization.
+- Model long-lived functionality as actors: a service is an Embassy task that
+  owns its state and its peripherals and is reached only through its handle and
+  typed messages. No exclusive peripheral sits behind a global lock; the only
+  shared resources are the SPI and I2C buses (`embassy_embedded_hal::shared_bus`) and the
+  network stack handle.
+- Keep `main` the composition root: initialize, construct handles, hand over
+  ownership, spawn, start.
 - Avoid unnecessary dynamic allocation.
 - Keep hardware, RF decoding and Home Assistant integration independent.
 - Write unit tests for packet decoding and protocol handling.
@@ -148,22 +284,25 @@ RF-envelope and profile compatibility validation before association.
 
 SX1262 → RF receiver → RF profile dispatch → vendor decoder → sensor state → ESPHome Native API → Home Assistant
 
-The receive, dispatch and WS90 decoding path and HMI-local sensor snapshots are
-implemented; a shared sensor state service and the Home Assistant integration
-remain planned.
+The receive, dispatch and WS90 decoding path, the shared `measurements` store,
+the ESPHome Native API with Noise encryption and the mDNS advertisement are
+implemented. The API and discovery are tested on a host against `snow` and
+`aioesphomeapi`, not yet on hardware or against a running Home Assistant.
+Still unverified: that Home Assistant's discovery accepts the advertisement,
+the entity ids it derives from the entity names, and its acceptance of the
+reported API version.
 
-Wi-Fi provisioning uses Improv BLE; network discovery via mDNS/DNS-SD remains
-planned.
+Wi-Fi provisioning uses Improv BLE.
 
 ### HMI test implementation
 
-The Unit C6L has a 64 × 48 pixel monochrome OLED. The firmware maintains
-volatile HMI snapshots and polls the active-low user button on P0 of the
+The Unit C6L has a 64 × 48 pixel monochrome OLED. The firmware keeps
+volatile sensor snapshots in `measurements` and polls the active-low user button on P0 of the
 PI4IOE5V6408 I/O expander. The pin and polarity follow the
 [board pin map](https://docs.m5stack.com/en/unit/Unit_C6L) and M5Unified's
 Unit C6L button handling. The user reports that the HMI works on hardware;
 the new connectivity indicators and RF/Wi-Fi/BLE coexistence still need
-hardware validation. The Home Assistant API is not implemented.
+hardware validation. The panel does not show Home Assistant connections yet.
 
 #### Screen layout and measurements
 
@@ -180,7 +319,7 @@ sensor**, identified by its complete model and transmitted device ID. Do not
 silently substitute another sensor or combine readings from different
 sensors. If no home sensor is configured, show `SET HOME`; if it has not
 reported or a measurement is unavailable, show `--` with the appropriate
-unit. Configure the identity in `src/config.rs`; there is no configuration UI.
+unit. Configure the identity in `src/main.rs`; there is no configuration UI.
 
 ```text
 HOME 01  #
@@ -277,12 +416,11 @@ Poll the button every 20 ms and debounce it for 30 ms. A debounced press shorter
 advance a screen. Continuing to hold for three seconds also authorizes Improv
 setup; the title indicates authorization and connection progress. A long press
 on home stays on home. A ten-second hold followed by release and a three-second
-hold within ten seconds confirms a credential-store reset. The RGB LED blinks
-yellow while awaiting confirmation and red while reset is queued or running;
-success is green briefly before reboot and failure is red. Hardware RMT
-continues the blink during blocking flash erasure. If the driver cannot start
-the reset indication, the reset is blocked and the display reports an error.
-LED and reset behavior still require hardware validation.
+hold within ten seconds confirms an all-settings reset. The OLED displays
+confirmation, progress, success or failure; progress is drawn before erasure.
+The bottom-right status LED is part of the boot/reset circuit and is not
+firmware-controlled. The programmable GPIO2 RGB LED is not used for reset.
+Reset behavior still requires hardware validation.
 
 Navigation must not block radio reception. If discovered capabilities change, preserve the
 currently shown semantic page where possible; otherwise return to home.
