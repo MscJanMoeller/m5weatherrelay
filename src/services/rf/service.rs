@@ -1,7 +1,7 @@
 //! Owns the SX1262 radio: receives the sensors' packets and publishes the measurements.
 
 use embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either3, select3};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as Raw;
 use embassy_time::{Delay, Duration, Instant, Ticker, Timer};
 use esp_hal::{
@@ -22,8 +22,9 @@ use super::{
     sensors::{self, PROFILE_ID, SensorData},
     task::{Config, Hardware},
 };
-use crate::log;
 use crate::platform::io_expander::{RadioFrontEnd, switch_radio_front_end};
+use crate::services::settings::{HomeSensor, HomeSensorReceiver, SettingsHandle};
+use crate::{log, log_warn};
 
 type Radio = Sx1262<
     SpiDevice<'static, Raw, Spi<'static, Async>, Output<'static>>,
@@ -36,13 +37,24 @@ pub(super) struct Service {
     radio: Radio,
     profile: RfProfile<SensorData>,
     measurements: Measurements,
+    home_sensor_changes: HomeSensorReceiver,
     resources: &'static Resources,
 }
 
 impl Service {
     /// Resets and configures the radio, then opens its antenna path.
-    pub async fn new(hardware: Hardware, config: Config, resources: &'static Resources) -> Self {
-        let measurements = Measurements::new(config.home_sensor, config.stale_after_ms);
+    pub async fn new(
+        hardware: Hardware,
+        config: Config,
+        settings: SettingsHandle,
+        resources: &'static Resources,
+    ) -> Self {
+        // The chosen home sensor, if one was ever chosen, replaces the factory default.
+        let home_sensor = match settings.home_sensor().await {
+            Some(HomeSensor(chosen)) => chosen.as_ref().and_then(sensors::resolve_sensor),
+            None => config.home_sensor,
+        };
+        let measurements = Measurements::new(home_sensor);
         // Readers wait for the first snapshot, so it is there before the radio is set up.
         resources.measurements.sender().send(measurements.clone());
 
@@ -79,8 +91,16 @@ impl Service {
             radio,
             profile,
             measurements,
+            home_sensor_changes: settings.home_sensor_changes(),
             resources,
         }
+    }
+
+    fn publish(&self) {
+        self.resources
+            .measurements
+            .sender()
+            .send(self.measurements.clone());
     }
 
     pub async fn run(mut self) -> ! {
@@ -90,9 +110,21 @@ impl Service {
         let mut heartbeat = Ticker::every(Duration::from_secs(10));
         loop {
             // DIO1 stays high until the IRQ flags are cleared, so no pin change is missed.
-            match select(self.radio.wait_for_irq_pin(), heartbeat.next()).await {
-                Either::First(result) => result.expect("SX1262 IRQ pin wait failed"),
-                Either::Second(()) => {
+            let event = select3(
+                self.radio.wait_for_irq_pin(),
+                heartbeat.next(),
+                self.home_sensor_changes.changed(),
+            )
+            .await;
+            match event {
+                Either3::First(result) => result.expect("SX1262 IRQ pin wait failed"),
+                Either3::Third(HomeSensor(chosen)) => {
+                    let chosen = chosen.as_ref().and_then(sensors::resolve_sensor);
+                    self.measurements.set_home_sensor(chosen);
+                    self.publish();
+                    continue;
+                }
+                Either3::Second(()) => {
                     if cfg!(feature = "verbose-rf-logs") {
                         log!(
                             "SX1262: listening; {} packets, DIO1 {}",
@@ -111,11 +143,12 @@ impl Service {
                 .await
                 .expect("SX1262 IRQ read failed");
             if flags & IRQ_ERRORS != 0 {
-                log!("SX1262: receive error IRQ 0x{:04x}", flags);
+                log_warn!("SX1262: receive error IRQ 0x{:04x}", flags);
                 self.radio
                     .clear_irq_flags(flags)
                     .await
                     .expect("SX1262 IRQ clear failed");
+                self.reject_packet();
             } else if flags & IRQ_RX_DONE != 0 {
                 match self.radio.read_packet(&mut buffer).await {
                     Ok(packet) => {
@@ -137,10 +170,12 @@ impl Service {
                         self.process_packet(&buffer[..packet.len]);
                     }
                     Err(RadioError::InvalidPacketLength(length)) => {
-                        log!("SX1262: unexpected packet length {}", length);
+                        log_warn!("SX1262: unexpected packet length {}", length);
+                        self.reject_packet();
                     }
                     Err(RadioError::PacketOverrun) => {
-                        log!("SX1262: packet dropped, next packet overwrote it");
+                        log_warn!("SX1262: packet dropped, next packet overwrote it");
+                        self.reject_packet();
                     }
                     Err(error) => panic!("SX1262 packet read failed: {:?}", error),
                 }
@@ -151,6 +186,12 @@ impl Service {
                 );
             }
         }
+    }
+
+    /// Counts a packet, or a failed read, that no sensor could use.
+    fn reject_packet(&mut self) {
+        self.measurements.reject_packet();
+        self.publish();
     }
 
     /// Decodes a packet and, if it is valid, adds it to the measurements and publishes them.
@@ -177,6 +218,7 @@ impl Service {
                 if worth_logging {
                     log!("{}: rejected packet: {:?}", self.profile.id(), error);
                 }
+                self.reject_packet();
                 return;
             }
         };
@@ -192,6 +234,7 @@ impl Service {
         let update = self.measurements.update(
             &decoded.data,
             decoded.capabilities,
+            decoded.stale_after,
             Instant::now().as_millis(),
         );
         match update {
@@ -206,12 +249,8 @@ impl Service {
                         device.device
                     );
                 }
-                self.resources
-                    .measurements
-                    .sender()
-                    .send(self.measurements.clone());
             }
-            Err(error) => log!(
+            Err(error) => log_warn!(
                 "Measurements: rejected {} {} device 0x{:08x}: {:?}",
                 device.model.vendor,
                 device.model.model_id,
@@ -219,5 +258,7 @@ impl Service {
                 error
             ),
         }
+        // Accepted or not, the reception counters changed.
+        self.publish();
     }
 }

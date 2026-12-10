@@ -120,7 +120,7 @@ mod tests {
         .into_buffered_graphics_mode();
         block_on(display.init()).unwrap();
         let screen = crate::services::hmi::Controller::default()
-            .screen(&crate::services::rf::Measurements::new(None, None), 0);
+            .screen(&crate::services::rf::Measurements::new(None), 0);
         block_on(draw_screen(&mut display, &screen)).unwrap();
         assert!(state.borrow().data.iter().flatten().any(|byte| *byte != 0));
         state.borrow_mut().fail_data = true;

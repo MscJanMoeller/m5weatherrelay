@@ -13,11 +13,11 @@ use improv_wifi_embedded::{
 };
 
 use super::{mapping, messages::SetupStatus, resources::Resources, task::Hardware};
-use crate::log;
 use crate::services::{
     settings::{DeviceNames, NameError, SettingsHandle},
     wifi::{ScanError, WifiHandle},
 };
+use crate::{log, log_warn};
 
 struct Adapter {
     resources: &'static Resources,
@@ -106,7 +106,7 @@ impl Handler for Adapter {
     }
 
     fn report_error(&self, context: &'static str, error: &dyn Debug) {
-        log!("BLE: {} failed: {:?}", context, error);
+        log_warn!("BLE: {} failed: {:?}", context, error);
     }
 
     fn diagnostic(&self, event: Diagnostic) {

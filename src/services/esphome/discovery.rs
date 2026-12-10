@@ -20,7 +20,7 @@ use embassy_time::{Duration, Timer};
 use heapless::String;
 
 use super::{PORT, resources::Resources, service::Context};
-use crate::log;
+use crate::log_warn;
 use crate::services::settings::DeviceNamesReceiver;
 
 const SERVICE: &str = "_esphomelib";
@@ -48,7 +48,7 @@ pub(super) async fn run(service: Context) {
     loop {
         stack.wait_config_up().await;
         if let Err(error) = respond(&udp, stack, rng, &mac_text, &mut names, resources).await {
-            log!("mDNS: stopped: {:?}", error);
+            log_warn!("mDNS: stopped: {:?}", error);
             Timer::after(RETRY_DELAY).await;
         }
     }

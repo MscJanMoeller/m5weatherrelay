@@ -25,10 +25,13 @@ mod storage;
 mod task;
 
 pub use messages::{StorageStatus, UpdateError};
-pub use types::{ApiKey, DeviceNames, NameError, WifiCredentials};
+pub use types::{
+    ApiKey, DEVICE_NAME_CAPACITY, DeviceNames, HOSTNAME_CAPACITY, HomeSensor, NameError, SensorId,
+    WifiCredentials,
+};
 
 #[cfg(target_arch = "riscv32")]
-pub use handle::{DeviceNamesReceiver, SettingsHandle, StorageStatusReceiver};
+pub use handle::{DeviceNamesReceiver, HomeSensorReceiver, SettingsHandle, StorageStatusReceiver};
 #[cfg(target_arch = "riscv32")]
 pub use resources::Resources;
 #[cfg(target_arch = "riscv32")]

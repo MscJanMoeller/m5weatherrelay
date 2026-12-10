@@ -22,6 +22,7 @@ use m5weatherrelay::{
     log,
     platform::{I2cBus, I2cDevice, SpiBus, io_expander},
     services::{
+        clock::{self, ClockHandle},
         esphome::{self, EsphomeHandle},
         hmi,
         improv::{self, ImprovHandle},
@@ -39,6 +40,7 @@ esp_bootloader_esp_idf::esp_app_desc!();
 static SETTINGS: settings::Resources = settings::Resources::new();
 static WIFI: wifi::Resources = wifi::Resources::new();
 static IMPROV: improv::Resources = improv::Resources::new();
+static CLOCK: clock::Resources = clock::Resources::new();
 static ESPHOME: esphome::Resources = esphome::Resources::new();
 static RF: rf::Resources = rf::Resources::new();
 static HMI: hmi::Resources = hmi::Resources::new();
@@ -105,6 +107,7 @@ async fn main(spawner: Spawner) {
     let settings = SettingsHandle::new(&SETTINGS);
     let wifi = WifiHandle::new(&WIFI);
     let improv = ImprovHandle::new(&IMPROV);
+    let clock = ClockHandle::new(&CLOCK);
     let esphome = EsphomeHandle::new(&ESPHOME);
     let rf = RfHandle::new(&RF);
 
@@ -158,18 +161,24 @@ async fn main(spawner: Spawner) {
                     },
                     device: 0x01136c,
                 }),
-                // The WS90 transmits every 8.8 s, so 60 s is about seven missed packets. A sensor
-                // that is silent for this long is stale: the HMI shows `!` and `--` and Home
-                // Assistant gets no value. `None` shows `?` (freshness unknown) instead.
-                stale_after_ms: Some(60_000),
             },
+            settings,
             &RF,
         )
         .expect("the RF task is spawned once"),
     );
     spawner.spawn(
-        esphome::task(esphome::Hardware { stack }, rf, settings, &ESPHOME)
-            .expect("the ESPHome task is spawned once"),
+        esphome::task(
+            esphome::Hardware { stack },
+            esphome::Peers {
+                rf,
+                settings,
+                clock,
+                wifi,
+            },
+            &ESPHOME,
+        )
+        .expect("the ESPHome task is spawned once"),
     );
     spawner.spawn(
         hmi::task(

@@ -294,11 +294,15 @@ mod tests {
     #[test]
     fn home_requires_the_configured_sensor_and_never_uses_another() {
         let controller = Controller::default();
-        let mut measurements = Measurements::new(None, None);
-        measurements.update(&sample(2), &ALL_KINDS, 0).unwrap();
+        let mut measurements = Measurements::new(None);
+        measurements
+            .update(&sample(2), &ALL_KINDS, None, 0)
+            .unwrap();
         assert_eq!(controller.screen(&measurements, 0).lines[2], "SET HOME");
-        let mut measurements = Measurements::new(Some(id(1)), None);
-        measurements.update(&sample(2), &ALL_KINDS, 0).unwrap();
+        let mut measurements = Measurements::new(Some(id(1)));
+        measurements
+            .update(&sample(2), &ALL_KINDS, None, 0)
+            .unwrap();
         assert_eq!(
             controller
                 .screen(&measurements, 0)
@@ -306,7 +310,9 @@ mod tests {
                 .as_deref(),
             Some("--C")
         );
-        measurements.update(&sample(1), &ALL_KINDS, 0).unwrap();
+        measurements
+            .update(&sample(1), &ALL_KINDS, None, 0)
+            .unwrap();
         let screen = controller.screen(&measurements, 0);
         assert_eq!(screen.lines[0], "HOME 01?");
         assert_eq!(screen.home_temperature.as_deref(), Some("21.4C"));
@@ -315,9 +321,13 @@ mod tests {
 
     #[test]
     fn groups_and_packs_measurements_across_sensors() {
-        let mut measurements = Measurements::new(Some(id(1)), Some(1000));
-        measurements.update(&sample(1), &ALL_KINDS, 0).unwrap();
-        measurements.update(&sample(2), &ALL_KINDS, 0).unwrap();
+        let mut measurements = Measurements::new(Some(id(1)));
+        measurements
+            .update(&sample(1), &ALL_KINDS, timeout_ms(1000), 0)
+            .unwrap();
+        measurements
+            .update(&sample(2), &ALL_KINDS, timeout_ms(1000), 0)
+            .unwrap();
         let mut controller = Controller::default();
         controller.next_page(&measurements);
         let climate = controller.screen(&measurements, 0);
@@ -350,8 +360,10 @@ mod tests {
 
     #[test]
     fn stale_devices_are_marked_and_show_no_values() {
-        let mut measurements = Measurements::new(Some(id(1)), Some(1000));
-        measurements.update(&sample(1), &ALL_KINDS, 100).unwrap();
+        let mut measurements = Measurements::new(Some(id(1)));
+        measurements
+            .update(&sample(1), &ALL_KINDS, timeout_ms(1000), 100)
+            .unwrap();
         let mut controller = Controller::default();
         let fresh = controller.screen(&measurements, 1099);
         assert_eq!(fresh.lines[0], "HOME 01 ");
@@ -380,7 +392,7 @@ mod tests {
 
     #[test]
     fn a_three_second_hold_authorizes_setup_once() {
-        let measurements = Measurements::new(None, None);
+        let measurements = Measurements::new(None);
         let mut controller = Controller::default();
         assert!(drive(&mut controller, &measurements, true, 0, 2_990).is_empty());
         assert_eq!(
@@ -391,7 +403,7 @@ mod tests {
 
     #[test]
     fn a_reset_needs_a_request_and_a_confirmed_second_hold() {
-        let measurements = Measurements::new(None, None);
+        let measurements = Measurements::new(None);
         let mut controller = Controller::default();
         // The first hold passes the setup threshold on its way to the request.
         assert_eq!(
@@ -426,7 +438,7 @@ mod tests {
 
     #[test]
     fn an_unconfirmed_reset_request_expires_and_clears_an_earlier_failure() {
-        let measurements = Measurements::new(None, None);
+        let measurements = Measurements::new(None);
         let mut controller = Controller::default();
         controller.handle(Event::ResetFailed, 0);
         assert_eq!(controller.screen(&measurements, 0).lines[0], "RST FAILED");
@@ -484,9 +496,14 @@ mod tests {
         let decoded = profile
             .decode(&ws90_packet(), |_| panic!("unexpected diagnostic"))
             .unwrap();
-        let mut measurements = Measurements::new(Some(decoded.data.device()), Some(1000));
+        let mut measurements = Measurements::new(Some(decoded.data.device()));
         measurements
-            .update(&decoded.data, decoded.capabilities, 100)
+            .update(
+                &decoded.data,
+                decoded.capabilities,
+                decoded.stale_after,
+                100,
+            )
             .unwrap();
         let mut controller = Controller::default();
         let home = controller.screen(&measurements, 100);

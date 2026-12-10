@@ -2,14 +2,16 @@
 //! `Wlan` interface (see `wlan`) performs the radio and IP operations and knows nothing about
 //! Improv. Persisting credentials is delegated to the settings service.
 
-use embassy_futures::select::{Either, Either3, select, select3};
-use embassy_time::{Duration, Timer};
+use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
+use embassy_time::{Duration, Ticker, Timer};
 
 use super::{messages::SubmissionOutcome, resources::Resources, task::Hardware, wlan::Wlan};
-use crate::log;
+use crate::log_warn;
 use crate::services::settings::{SettingsHandle, WifiCredentials};
 
 const RETRY_DELAY: Duration = Duration::from_secs(10);
+/// How often the signal strength is read while connected.
+const SIGNAL_INTERVAL: Duration = Duration::from_secs(10);
 
 enum State {
     /// Nothing to connect to until the user submits credentials.
@@ -89,6 +91,10 @@ impl Service {
         self.resources.link.sender().send(connected);
     }
 
+    fn publish_signal(&self, dbm: Option<i32>) {
+        self.resources.signal.lock(|signal| signal.set(dbm));
+    }
+
     /// Answers a scan request, which may arrive in any state.
     async fn serve_scan_request(&mut self) {
         let access_points = self.wlan.scan().await;
@@ -134,6 +140,7 @@ impl Service {
         match result {
             Ok(()) => {
                 self.set_link(true);
+                self.publish_signal(self.wlan.rssi());
                 if submitted {
                     let saved = self.settings.save_wifi(credentials.clone()).await;
                     resources.outcome.signal(match saved {
@@ -145,7 +152,7 @@ impl Service {
                 State::Connected
             }
             Err(error) => {
-                log!("Wi-Fi: connection or DHCP failed: {:?}", error);
+                log_warn!("Wi-Fi: connection or DHCP failed: {:?}", error);
                 if submitted {
                     resources
                         .outcome
@@ -158,26 +165,30 @@ impl Service {
 
     async fn stay_connected(&mut self) -> State {
         let resources = self.resources;
+        let mut signal = Ticker::every(SIGNAL_INTERVAL);
         let next = loop {
-            match select3(
+            match select4(
                 resources.submissions.receive(),
                 self.wlan.wait_for_link_loss(),
                 resources.scans.next(),
+                signal.next(),
             )
             .await
             {
-                Either3::First(next) => break State::submitted(next),
-                Either3::Second(()) => break self.state_for_known_credentials(),
-                Either3::Third(()) => {
+                Either4::First(next) => break State::submitted(next),
+                Either4::Second(()) => break self.state_for_known_credentials(),
+                Either4::Third(()) => {
                     self.serve_scan_request().await;
                     if !self.wlan.is_associated() {
-                        log!("Wi-Fi: disconnected while scanning");
+                        log_warn!("Wi-Fi: disconnected while scanning");
                         break self.state_for_known_credentials();
                     }
                 }
+                Either4::Fourth(()) => self.publish_signal(self.wlan.rssi()),
             }
         };
         self.set_link(false);
+        self.publish_signal(None);
         next
     }
 

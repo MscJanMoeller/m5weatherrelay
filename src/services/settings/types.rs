@@ -90,6 +90,45 @@ pub enum NameError {
     DeviceName,
 }
 
+pub const VENDOR_CAPACITY: usize = 24;
+pub const MODEL_ID_CAPACITY: usize = 32;
+
+/// The identity of a sensor as stored: its model by name, and its number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SensorId {
+    vendor: String<VENDOR_CAPACITY>,
+    model_id: String<MODEL_ID_CAPACITY>,
+    device: u32,
+}
+
+impl SensorId {
+    /// `None` if a name is too long to store.
+    pub fn new(vendor: &str, model_id: &str, device: u32) -> Option<Self> {
+        Some(Self {
+            vendor: String::try_from(vendor).ok()?,
+            model_id: String::try_from(model_id).ok()?,
+            device,
+        })
+    }
+
+    pub fn vendor(&self) -> &str {
+        &self.vendor
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    pub fn device(&self) -> u32 {
+        self.device
+    }
+}
+
+/// The sensor the front panel shows first. Choosing none is a choice too: it replaces the factory
+/// default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeSensor(pub Option<SensorId>);
+
 #[cfg(test)]
 mod tests {
     use super::*;

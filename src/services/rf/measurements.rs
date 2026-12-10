@@ -5,11 +5,15 @@
 //! it keeps each device's most recent snapshot, a stable short alias, and when
 //! the device was last heard, so readers can tell stale values from fresh ones.
 
+use core::time::Duration;
+
 use heapless::Vec;
 use rf_sensor::model::{DeviceId, Measurement, MeasurementKind, Sample};
 
 const DEVICE_CAPACITY: usize = 16;
 const KIND_COUNT: usize = 11;
+/// The label of the home sensor.
+const HOME_ALIAS: [u8; 2] = *b"01";
 
 const fn index(kind: MeasurementKind) -> usize {
     match kind {
@@ -55,6 +59,7 @@ pub struct Device {
     id: DeviceId,
     alias: [u8; 2],
     capabilities: &'static [MeasurementKind],
+    stale_after_ms: Option<u64>,
     values: [Option<Measurement>; KIND_COUNT],
     last_seen_ms: u64,
 }
@@ -73,27 +78,43 @@ impl Device {
     pub fn capabilities(&self) -> &'static [MeasurementKind] {
         self.capabilities
     }
+
+    /// When the device was last heard, in milliseconds since boot (`Instant::as_millis`). The
+    /// clock service turns that into a Unix time.
+    pub fn last_seen_ms(&self) -> u64 {
+        self.last_seen_ms
+    }
+}
+
+/// How many of the radio's packets became measurements and how many did not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reception {
+    /// Packets from a sensor, which updated its measurements.
+    pub accepted: u32,
+    /// Packets that no sensor could use: unrecognized, invalid, or refused by the store, and
+    /// reads the radio failed.
+    pub rejected: u32,
 }
 
 #[derive(Clone)]
 pub struct Measurements {
     home_sensor: Option<DeviceId>,
-    stale_after_ms: Option<u64>,
     devices: Vec<Device, DEVICE_CAPACITY>,
     next_alias: u16,
     generation: u32,
+    reception: Reception,
 }
 
 impl Measurements {
     /// The home sensor always keeps a free slot, so other sensors cannot crowd
     /// it out.
-    pub fn new(home_sensor: Option<DeviceId>, stale_after_ms: Option<u64>) -> Self {
+    pub fn new(home_sensor: Option<DeviceId>) -> Self {
         Self {
             home_sensor,
-            stale_after_ms,
             devices: Vec::new(),
             next_alias: 2,
             generation: 0,
+            reception: Reception::default(),
         }
     }
 
@@ -101,9 +122,37 @@ impl Measurements {
         self.home_sensor
     }
 
+    /// Makes `home_sensor` the one the front panel shows first, which keeps the alias `01`. If
+    /// both the new and the old home sensor are known, they swap aliases.
+    pub fn set_home_sensor(&mut self, home_sensor: Option<DeviceId>) {
+        if self.home_sensor == home_sensor {
+            return;
+        }
+        self.home_sensor = home_sensor;
+        let new = home_sensor.and_then(|id| self.devices.iter().position(|d| d.id == id));
+        if let Some(new) = new {
+            let previous = self.devices[new].alias;
+            if let Some(holder) = self.devices.iter_mut().find(|d| d.alias == HOME_ALIAS) {
+                holder.alias = previous;
+            }
+            self.devices[new].alias = HOME_ALIAS;
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     /// Changes with every accepted update, so a reader can tell whether it has seen the latest.
     pub fn generation(&self) -> u32 {
         self.generation
+    }
+
+    pub fn reception(&self) -> Reception {
+        self.reception
+    }
+
+    /// Counts a packet, or a failed read, that no sensor could use. It does not change the
+    /// `generation`, as no measurement changed.
+    pub fn reject_packet(&mut self) {
+        self.reception.rejected = self.reception.rejected.wrapping_add(1);
     }
 
     /// The devices in discovery order.
@@ -116,7 +165,7 @@ impl Measurements {
     }
 
     pub fn freshness(&self, device: &Device, now_ms: u64) -> Freshness {
-        match self.stale_after_ms {
+        match device.stale_after_ms {
             Some(timeout) if now_ms.saturating_sub(device.last_seen_ms) >= timeout => {
                 Freshness::Stale
             }
@@ -139,13 +188,32 @@ impl Measurements {
         }
     }
 
-    /// Replace a device's entire snapshot only after validating it.
+    /// Replace a device's entire snapshot only after validating it. `stale_after` is the
+    /// model's staleness timeout (`SensorModelDefinition::stale_after`).
     pub fn update(
         &mut self,
         sample: &impl Sample,
         capabilities: &'static [MeasurementKind],
+        stale_after: Option<Duration>,
         now_ms: u64,
     ) -> Result<UpdateOutcome, UpdateError> {
+        let outcome = self.try_update(sample, capabilities, stale_after, now_ms);
+        match outcome {
+            Ok(_) => self.reception.accepted = self.reception.accepted.wrapping_add(1),
+            Err(_) => self.reject_packet(),
+        }
+        outcome
+    }
+
+    fn try_update(
+        &mut self,
+        sample: &impl Sample,
+        capabilities: &'static [MeasurementKind],
+        stale_after: Option<Duration>,
+        now_ms: u64,
+    ) -> Result<UpdateOutcome, UpdateError> {
+        let stale_after_ms =
+            stale_after.map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
         let id = sample.device();
         let position = self.devices.iter().position(|device| device.id == id);
         if let Some(position) = position {
@@ -185,11 +253,18 @@ impl Measurements {
             let device = &mut self.devices[position];
             device.values = values;
             device.last_seen_ms = now_ms;
+            device.stale_after_ms = stale_after_ms;
             self.generation = self.generation.wrapping_add(1);
             Ok(UpdateOutcome::Existing)
         } else {
             let alias = if self.home_sensor == Some(id) {
-                *b"01"
+                // The label of the home sensor goes to the new device; its holder, if any, gets
+                // another one.
+                if let Some(holder) = self.devices.iter_mut().find(|d| d.alias == HOME_ALIAS) {
+                    holder.alias = alias(self.next_alias);
+                    self.next_alias += 1;
+                }
+                HOME_ALIAS
             } else {
                 let alias = alias(self.next_alias);
                 self.next_alias += 1;
@@ -200,6 +275,7 @@ impl Measurements {
                     id,
                     alias,
                     capabilities,
+                    stale_after_ms,
                     values,
                     last_seen_ms: now_ms,
                 })
@@ -238,6 +314,10 @@ pub(crate) mod test_support {
         MeasurementKind::RainActive,
     ];
     pub static TEMPERATURE_ONLY: [MeasurementKind; 1] = [MeasurementKind::Temperature];
+
+    pub fn timeout_ms(milliseconds: u64) -> Option<Duration> {
+        Some(Duration::from_millis(milliseconds))
+    }
 
     pub fn id(device: u32) -> DeviceId {
         DeviceId {
@@ -318,14 +398,19 @@ mod tests {
 
     #[test]
     fn complete_snapshots_clear_missing_values_and_expire_on_time() {
-        let mut measurements = Measurements::new(Some(id(1)), Some(1000));
+        let mut measurements = Measurements::new(Some(id(1)));
+        let timeout = Some(Duration::from_millis(1000));
         let mut sensor = sample(1);
-        measurements.update(&sensor, &ALL_KINDS, 100).unwrap();
+        measurements
+            .update(&sensor, &ALL_KINDS, timeout, 100)
+            .unwrap();
         assert_eq!(temperature(&measurements, 1, 100), Some(21.4));
         sensor
             .values
             .retain(|value| value.kind() != MeasurementKind::Temperature);
-        measurements.update(&sensor, &ALL_KINDS, 200).unwrap();
+        measurements
+            .update(&sensor, &ALL_KINDS, timeout, 200)
+            .unwrap();
         let device = measurements.device(id(1)).unwrap();
         assert_eq!(temperature(&measurements, 1, 1199), None);
         assert!(
@@ -344,15 +429,19 @@ mod tests {
 
     #[test]
     fn generation_advances_only_with_accepted_updates() {
-        let mut measurements = Measurements::new(None, None);
+        let mut measurements = Measurements::new(None);
         assert_eq!(measurements.generation(), 0);
-        measurements.update(&sample(1), &ALL_KINDS, 0).unwrap();
+        measurements
+            .update(&sample(1), &ALL_KINDS, None, 0)
+            .unwrap();
         assert_eq!(measurements.generation(), 1);
-        measurements.update(&sample(1), &ALL_KINDS, 1).unwrap();
+        measurements
+            .update(&sample(1), &ALL_KINDS, None, 1)
+            .unwrap();
         assert_eq!(measurements.generation(), 2);
         assert!(
             measurements
-                .update(&sample(1), &TEMPERATURE_ONLY, 2)
+                .update(&sample(1), &TEMPERATURE_ONLY, None, 2)
                 .is_err()
         );
         assert_eq!(measurements.generation(), 2);
@@ -360,8 +449,10 @@ mod tests {
 
     #[test]
     fn freshness_is_unknown_without_a_timeout() {
-        let mut measurements = Measurements::new(None, None);
-        measurements.update(&sample(1), &ALL_KINDS, 0).unwrap();
+        let mut measurements = Measurements::new(None);
+        measurements
+            .update(&sample(1), &ALL_KINDS, None, 0)
+            .unwrap();
         let device = measurements.device(id(1)).unwrap();
         assert_eq!(measurements.freshness(device, u64::MAX), Freshness::Unknown);
         assert!(
@@ -373,14 +464,14 @@ mod tests {
 
     #[test]
     fn invalid_snapshots_do_not_replace_last_valid_values() {
-        let mut measurements = Measurements::new(Some(id(1)), None);
+        let mut measurements = Measurements::new(Some(id(1)));
         let mut sensor = sample(1);
-        measurements.update(&sensor, &ALL_KINDS, 0).unwrap();
+        measurements.update(&sensor, &ALL_KINDS, None, 0).unwrap();
         sensor
             .values
             .push(number(MeasurementKind::Temperature, 0.0));
         assert_eq!(
-            measurements.update(&sensor, &ALL_KINDS, 1),
+            measurements.update(&sensor, &ALL_KINDS, None, 1),
             Err(UpdateError::DuplicateMeasurement(
                 MeasurementKind::Temperature
             ))
@@ -391,52 +482,148 @@ mod tests {
             values: vec![number(MeasurementKind::Humidity, 30.0)],
         };
         assert_eq!(
-            measurements.update(&other, &TEMPERATURE_ONLY, 1),
+            measurements.update(&other, &TEMPERATURE_ONLY, None, 1),
             Err(UpdateError::UnsupportedMeasurement(
                 MeasurementKind::Humidity
             ))
         );
         assert_eq!(
-            measurements.update(&sample(1), &TEMPERATURE_ONLY, 1),
+            measurements.update(&sample(1), &TEMPERATURE_ONLY, None, 1),
             Err(UpdateError::CapabilitiesChanged)
         );
     }
 
     #[test]
     fn capacity_is_explicit_and_aliases_do_not_change() {
-        let mut measurements = Measurements::new(None, None);
+        let mut measurements = Measurements::new(None);
         for n in 0..DEVICE_CAPACITY {
             assert_eq!(
-                measurements.update(&empty(n as u32), &TEMPERATURE_ONLY, 0),
+                measurements.update(&empty(n as u32), &TEMPERATURE_ONLY, None, 0),
                 Ok(UpdateOutcome::Discovered(alias(n as u16 + 2)))
             );
         }
         assert_eq!(
-            measurements.update(&empty(100), &TEMPERATURE_ONLY, 0),
+            measurements.update(&empty(100), &TEMPERATURE_ONLY, None, 0),
             Err(UpdateError::CapacityExceeded)
         );
         assert_eq!(measurements.devices()[0].alias(), *b"02");
         assert_eq!(
-            measurements.update(&sample(0), &ALL_KINDS, 1),
+            measurements.update(&sample(0), &ALL_KINDS, None, 1),
             Err(UpdateError::CapabilitiesChanged)
         );
     }
 
     #[test]
     fn reserves_capacity_for_the_configured_home_sensor() {
-        let mut measurements = Measurements::new(Some(id(100)), None);
+        let mut measurements = Measurements::new(Some(id(100)));
         for n in 0..DEVICE_CAPACITY - 1 {
             measurements
-                .update(&empty(n as u32), &TEMPERATURE_ONLY, 0)
+                .update(&empty(n as u32), &TEMPERATURE_ONLY, None, 0)
                 .unwrap();
         }
         assert_eq!(
-            measurements.update(&empty(99), &TEMPERATURE_ONLY, 0),
+            measurements.update(&empty(99), &TEMPERATURE_ONLY, None, 0),
             Err(UpdateError::CapacityExceeded)
         );
         assert_eq!(
-            measurements.update(&empty(100), &TEMPERATURE_ONLY, 0),
+            measurements.update(&empty(100), &TEMPERATURE_ONLY, None, 0),
             Ok(UpdateOutcome::Discovered(*b"01"))
         );
+    }
+
+    #[test]
+    fn each_device_keeps_the_timeout_of_its_model() {
+        let mut measurements = Measurements::new(None);
+        measurements
+            .update(&sample(1), &ALL_KINDS, Some(Duration::from_millis(1000)), 0)
+            .unwrap();
+        measurements
+            .update(&sample(2), &ALL_KINDS, Some(Duration::from_millis(50)), 0)
+            .unwrap();
+        let first = measurements.device(id(1)).unwrap();
+        let second = measurements.device(id(2)).unwrap();
+        assert_eq!(measurements.freshness(first, 100), Freshness::Fresh);
+        assert_eq!(measurements.freshness(second, 100), Freshness::Stale);
+    }
+
+    #[test]
+    fn reception_counts_accepted_and_rejected_packets_without_touching_the_generation() {
+        let mut measurements = Measurements::new(None);
+        measurements
+            .update(&sample(1), &ALL_KINDS, None, 0)
+            .unwrap();
+        assert!(
+            measurements
+                .update(&sample(1), &TEMPERATURE_ONLY, None, 1)
+                .is_err()
+        );
+        measurements.reject_packet();
+        assert_eq!(
+            measurements.reception(),
+            Reception {
+                accepted: 1,
+                rejected: 2
+            }
+        );
+        assert_eq!(measurements.generation(), 1);
+    }
+
+    fn aliases(measurements: &Measurements) -> std::vec::Vec<(u32, [u8; 2])> {
+        measurements
+            .devices()
+            .iter()
+            .map(|device| (device.id().device, device.alias()))
+            .collect()
+    }
+
+    #[test]
+    fn a_new_home_sensor_that_is_known_takes_the_home_alias() {
+        let mut measurements = Measurements::new(Some(id(1)));
+        for n in 1..=3 {
+            measurements
+                .update(&empty(n), &TEMPERATURE_ONLY, None, 0)
+                .unwrap();
+        }
+        assert_eq!(
+            aliases(&measurements),
+            [(1, *b"01"), (2, *b"02"), (3, *b"03")]
+        );
+        let generation = measurements.generation();
+        measurements.set_home_sensor(Some(id(3)));
+        assert_eq!(measurements.home_sensor(), Some(id(3)));
+        assert_eq!(
+            aliases(&measurements),
+            [(1, *b"03"), (2, *b"02"), (3, *b"01")]
+        );
+        assert_ne!(measurements.generation(), generation);
+        let generation = measurements.generation();
+        measurements.set_home_sensor(Some(id(3)));
+        assert_eq!(measurements.generation(), generation);
+    }
+
+    #[test]
+    fn a_new_home_sensor_that_is_not_known_yet_takes_the_home_alias_when_it_arrives() {
+        let mut measurements = Measurements::new(Some(id(1)));
+        measurements
+            .update(&empty(1), &TEMPERATURE_ONLY, None, 0)
+            .unwrap();
+        measurements.set_home_sensor(Some(id(5)));
+        assert_eq!(aliases(&measurements), [(1, *b"01")]);
+        measurements
+            .update(&empty(5), &TEMPERATURE_ONLY, None, 0)
+            .unwrap();
+        assert_eq!(aliases(&measurements), [(1, *b"02"), (5, *b"01")]);
+    }
+
+    #[test]
+    fn without_a_home_sensor_no_slot_is_reserved() {
+        let mut measurements = Measurements::new(Some(id(100)));
+        measurements.set_home_sensor(None);
+        for n in 0..DEVICE_CAPACITY as u32 {
+            measurements
+                .update(&empty(n), &TEMPERATURE_ONLY, None, 0)
+                .unwrap();
+        }
+        assert_eq!(measurements.devices().len(), DEVICE_CAPACITY);
     }
 }

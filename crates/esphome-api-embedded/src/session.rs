@@ -9,23 +9,33 @@
 
 use core::fmt::Write as _;
 
-use femtopb::{EnumValue, Message};
+use femtopb::{EnumValue, Message, Repeated};
 use heapless::{String, Vec};
 use zeroize::Zeroize;
 
-use crate::entity::{Entities, Kind, Value};
+use crate::entity::{Category, Command, Entities, Kind, MAX_OPTIONS, Text, Value};
 use crate::frame::{self, NOISE, NOISE_HEADER_LEN, PLAINTEXT, PLAINTEXT_HEADER_MAX_LEN, Parsed};
-use crate::message::{self, DisconnectReason, EntityCategory};
+use crate::message::{self, DisconnectReason, EntityCategory, LogLevel};
 use crate::noise::{self, HANDSHAKE_LEN, KEY_LEN, TAG_LEN, Transport};
+use crate::zstd;
 
 /// The largest frame a client may send; ESPHome clients only send small requests.
 const RX_CAPACITY: usize = 256;
-/// The largest frame the device sends: a device info response is the biggest message.
-const TX_CAPACITY: usize = 384;
+/// The largest frame the device sends: the device wizard, or else a device info response.
+const TX_CAPACITY: usize = 1024;
+/// A Noise frame adds its header, the message header and the authentication tag to a message.
+const NOISE_OVERHEAD: usize = NOISE_HEADER_LEN + 4 + TAG_LEN;
+/// The wizard's `bytes` field adds its tag and a length of up to two bytes to the zstd frame.
+const WIZARD_FIELD_OVERHEAD: usize = 3;
+/// The longest wizard JSON the session sends, in bytes.
+pub const MAX_WIZARD_LEN: usize =
+    TX_CAPACITY - NOISE_OVERHEAD - WIZARD_FIELD_OVERHEAD - zstd::MAX_OVERHEAD;
+/// The longest log line the session sends, in bytes; a longer one is cut.
+pub const MAX_LOG_LEN: usize = 240;
 /// Longest client hello accepted. ESPHome ignores its contents but mixes it into the handshake.
 const CLIENT_HELLO_CAPACITY: usize = 32;
 const API_VERSION_MAJOR: u32 = 1;
-const API_VERSION_MINOR: u32 = 10;
+const API_VERSION_MINOR: u32 = 19;
 const NOISE_PROLOGUE: &[u8] = b"NoiseAPIInit";
 const HANDSHAKE_OK: u8 = 0;
 const HANDSHAKE_ERROR: u8 = 1;
@@ -40,6 +50,10 @@ pub struct Identity<'a> {
     pub manufacturer: &'a str,
     pub model: &'a str,
     pub version: &'a str,
+    /// The JSON of the wizard Home Assistant shows when the device is added, or empty if it has
+    /// none. It is sent to clients that proved the key, and at most [`MAX_WIZARD_LEN`] bytes of
+    /// it; a longer one is not sent.
+    pub wizard: &'a str,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,6 +77,9 @@ enum Job {
     HandshakeReply,
     Hello,
     DeviceInfo,
+    Capabilities,
+    Wizard,
+    TimeRequest,
     Pong,
     List { next: usize, end: usize },
     States { next: usize, end: usize },
@@ -80,6 +97,12 @@ enum KeyUpdate {
 
 enum Incoming {
     Message(u16),
+    /// A client's clock reading, in seconds since the Unix epoch.
+    Time(u32),
+    /// A client wants to change a setting.
+    Command(Command),
+    /// A client wants log lines up to this level.
+    Logs(LogLevel),
     /// `None` if the key in the request has the wrong length or is all zeros.
     SetKey(Option<[u8; KEY_LEN]>),
 }
@@ -99,10 +122,16 @@ pub struct Session<'a> {
     transport: Option<Transport>,
     client_hello: Vec<u8, CLIENT_HELLO_CAPACITY>,
     handshake_reply: [u8; 1 + HANDSHAKE_LEN],
-    /// Entities announced to the client, if it asked for them.
-    listed: Option<usize>,
+    /// The number of entities and their layout, as announced to the client, if it asked for them.
+    listed: Option<(usize, u32)>,
     subscribed: bool,
     refresh: bool,
+    time_requested: bool,
+    /// The client's clock reading, until [`Session::take_time`] takes it.
+    time: Option<u32>,
+    /// The client's wish, until [`Session::take_command`] takes it.
+    command: Option<Command>,
+    log_level: LogLevel,
     rx: [u8; RX_CAPACITY],
     rx_len: usize,
     tx: [u8; TX_CAPACITY],
@@ -158,6 +187,10 @@ impl<'a> Session<'a> {
             listed: None,
             subscribed: false,
             refresh: false,
+            time_requested: false,
+            time: None,
+            command: None,
+            log_level: LogLevel::None,
             rx: [0; RX_CAPACITY],
             rx_len: 0,
             tx: [0; TX_CAPACITY],
@@ -183,10 +216,62 @@ impl<'a> Session<'a> {
 
     /// Asks for all states to be sent again to a client that subscribed to them.
     ///
-    /// If entities appeared since the client listed them, the client is disconnected
+    /// If entities appeared or changed since the client listed them, the client is disconnected
     /// instead so that it lists them again after reconnecting.
     pub fn request_states(&mut self) {
         self.refresh = true;
+    }
+
+    /// Asks the client for its clock once its hello is answered. Its answer is handed out by
+    /// [`Self::take_time`]. An unprovisioned session does not ask, as it does not know the
+    /// client.
+    pub fn request_time(&mut self) {
+        self.time_requested = true;
+    }
+
+    /// The latest clock reading a client sent, in seconds since the Unix epoch.
+    ///
+    /// A client sends it when asked by [`Self::request_time`]. A reading that is not set, or from
+    /// a client that did not prove the key, is not handed out.
+    pub fn take_time(&mut self) -> Option<u32> {
+        self.time.take()
+    }
+
+    /// A change of a setting a client asked for, if it proved the key.
+    ///
+    /// No further request is read until it is taken. The device decides whether to follow it,
+    /// then calls [`Self::request_states`] so that the client sees the outcome.
+    pub fn take_command(&mut self) -> Option<Command> {
+        self.command.take()
+    }
+
+    /// The most verbose log lines the client asked for with a log subscription; none by default.
+    pub fn log_level(&self) -> LogLevel {
+        self.log_level
+    }
+
+    /// A frame carrying a log line, if the client asked for lines of this `level`.
+    ///
+    /// Call it only after [`Self::poll_transmit`] returned `None`, and write the frame before
+    /// polling again.
+    pub fn log_frame(&mut self, level: LogLevel, line: &[u8]) -> Option<&[u8]> {
+        if self.stage != Stage::Open
+            || self.job != Job::Idle
+            || self.provisionable
+            || !self.log_level.admits(level)
+        {
+            return None;
+        }
+        let line = &line[..line.len().min(MAX_LOG_LEN)];
+        let len = self.send(
+            message::SUBSCRIBE_LOGS_RESPONSE,
+            &message::SubscribeLogsResponse {
+                level: EnumValue::Known(level),
+                message: line,
+                ..Default::default()
+            },
+        )?;
+        Some(&self.tx[..len])
     }
 
     /// A key a client asked to store. Answer with [`Self::key_stored`].
@@ -230,7 +315,7 @@ impl<'a> Session<'a> {
                 }
                 continue;
             }
-            if !matches!(self.key, KeyUpdate::Idle) {
+            if !matches!(self.key, KeyUpdate::Idle) || self.command.is_some() {
                 return None;
             }
             if self.provisioning_closed && self.greeted {
@@ -245,6 +330,11 @@ impl<'a> Session<'a> {
                 self.refresh_states(entities);
                 continue;
             }
+            if self.time_requested && self.greeted && !self.provisionable {
+                self.time_requested = false;
+                self.job = Job::TimeRequest;
+                continue;
+            }
             return None;
         }
     }
@@ -253,10 +343,15 @@ impl<'a> Session<'a> {
         if !self.subscribed {
             return;
         }
-        let end = entities.count();
+        let listing = (entities.count(), entities.layout());
         self.job = match self.listed {
-            Some(listed) if listed != end => Job::DisconnectRequest(DisconnectReason::Unspecified),
-            _ => Job::States { next: 0, end },
+            Some(listed) if listed != listing => {
+                Job::DisconnectRequest(DisconnectReason::Unspecified)
+            }
+            _ => Job::States {
+                next: 0,
+                end: listing.0,
+            },
         };
     }
 
@@ -385,7 +480,28 @@ impl<'a> Session<'a> {
             }
         };
         if id != message::NOISE_ENCRYPTION_SET_KEY_REQUEST {
-            return Some(Incoming::Message(id));
+            return Some(match id {
+                // A client without a valid clock sends zero, which is no time to keep.
+                message::GET_TIME_RESPONSE => match message::GetTimeResponse::decode(data) {
+                    Ok(response) if response.epoch_seconds != 0 => {
+                        Incoming::Time(response.epoch_seconds)
+                    }
+                    _ => Incoming::Message(id),
+                },
+                message::SELECT_COMMAND_REQUEST | message::TEXT_COMMAND_REQUEST => {
+                    read_command(id, data).map_or(Incoming::Message(id), Incoming::Command)
+                }
+                message::SUBSCRIBE_LOGS_REQUEST => {
+                    match message::SubscribeLogsRequest::decode(data) {
+                        Ok(request) => Incoming::Logs(match request.level {
+                            EnumValue::Known(level) => level,
+                            EnumValue::Unknown(_) => LogLevel::VeryVerbose,
+                        }),
+                        Err(_) => Incoming::Message(id),
+                    }
+                }
+                _ => Incoming::Message(id),
+            });
         }
         let request = message::NoiseEncryptionSetKeyRequest::decode(data).ok()?;
         // ESPHome refuses the all-zero key too: it is the one anybody may use to connect.
@@ -404,15 +520,26 @@ impl<'a> Session<'a> {
             Incoming::Message(message::HELLO_REQUEST) => self.job = Job::Hello,
             Incoming::Message(message::DEVICE_INFO_REQUEST) => self.job = Job::DeviceInfo,
             Incoming::Message(message::PING_REQUEST) => self.job = Job::Pong,
+            // Clients of 1.15 and later wait for the capabilities before they connect fully.
+            Incoming::Message(message::DEVICE_CAPABILITIES_REQUEST) => {
+                self.job = Job::Capabilities;
+            }
+            Incoming::Message(message::DEVICE_WIZARD_REQUEST) if self.wizard().is_some() => {
+                self.job = Job::Wizard;
+            }
+            // Only a client that proved the key may set the clock, change settings or read logs.
+            Incoming::Time(epoch) if !self.provisionable => self.time = Some(epoch),
+            Incoming::Command(command) if !self.provisionable => self.command = Some(command),
+            Incoming::Logs(level) if !self.provisionable => self.log_level = level,
             Incoming::Message(message::LIST_ENTITIES_REQUEST) => {
                 // Home Assistant lists the entities before it provisions a key, so an
                 // unprovisioned session answers with an empty list.
-                let end = if self.provisionable {
-                    0
+                let (end, layout) = if self.provisionable {
+                    (0, 0)
                 } else {
-                    entities.count()
+                    (entities.count(), entities.layout())
                 };
-                self.listed = Some(end);
+                self.listed = Some((end, layout));
                 self.job = Job::List { next: 0, end };
             }
             Incoming::Message(message::SUBSCRIBE_STATES_REQUEST) if !self.provisionable => {
@@ -425,8 +552,15 @@ impl<'a> Session<'a> {
             Incoming::Message(message::DISCONNECT_REQUEST) => self.job = Job::DisconnectResponse,
             Incoming::Message(message::DISCONNECT_RESPONSE) => self.close(),
             // Messages for features this device does not have are ignored, as ESPHome does.
-            Incoming::Message(_) => {}
+            Incoming::Message(_) | Incoming::Time(_) | Incoming::Command(_) | Incoming::Logs(_) => {
+            }
         }
+    }
+
+    /// The wizard JSON, if this session serves one: the client proved the key and the wizard fits.
+    fn wizard(&self) -> Option<&'a str> {
+        let json = self.identity.wizard;
+        (!self.provisionable && !json.is_empty() && json.len() <= MAX_WIZARD_LEN).then_some(json)
     }
 
     /// Builds the next frame of the current job into the transmit buffer.
@@ -459,6 +593,21 @@ impl<'a> Session<'a> {
                 )
             }
             Job::DeviceInfo => self.write_device_info(),
+            Job::Capabilities => {
+                let wizard = self.wizard().map(|_| message::WizardCapabilities {
+                    configured: true,
+                    ..Default::default()
+                });
+                self.send(
+                    message::DEVICE_CAPABILITIES_RESPONSE,
+                    &message::DeviceCapabilitiesResponse {
+                        wizard,
+                        ..Default::default()
+                    },
+                )
+            }
+            Job::Wizard => self.write_wizard(),
+            Job::TimeRequest => self.send_empty(message::GET_TIME_REQUEST),
             Job::Pong => self.send_empty(message::PING_RESPONSE),
             Job::List { next, end } => self.write_listing(entities, next, end),
             Job::States { next, end } => self.write_state(entities, next, end),
@@ -484,6 +633,32 @@ impl<'a> Session<'a> {
                 self.send_empty(message::DISCONNECT_RESPONSE)
             }
         }
+    }
+
+    fn write_wizard(&mut self) -> Option<usize> {
+        let json = self.wizard()?.as_bytes();
+        let frame_len = zstd::raw_frame_len(json.len())?;
+        // The response is the field `data`: its tag, the length as a varint, and the frame.
+        let mut prefix = [0x0a, 0, 0];
+        let prefix_len = if frame_len < 0x80 {
+            prefix[1] = u8::try_from(frame_len).ok()?;
+            2
+        } else {
+            prefix[1] = (frame_len & 0x7f) as u8 | 0x80;
+            prefix[2] = u8::try_from(frame_len >> 7)
+                .ok()
+                .filter(|&high| high < 0x80)?;
+            3
+        };
+        self.write_message(
+            message::DEVICE_WIZARD_RESPONSE,
+            prefix_len + frame_len,
+            |buf| {
+                buf[..prefix_len].copy_from_slice(&prefix[..prefix_len]);
+                // The buffer has exactly the length of the frame.
+                let _ = zstd::write_raw_frame(json, &mut buf[prefix_len..]);
+            },
+        )
     }
 
     fn write_device_info(&mut self) -> Option<usize> {
@@ -515,10 +690,10 @@ impl<'a> Session<'a> {
             end,
         };
         let entity = entities.entity(next)?;
-        let entity_category = EnumValue::Known(if entity.diagnostic {
-            EntityCategory::Diagnostic
-        } else {
-            EntityCategory::None
+        let entity_category = EnumValue::Known(match entity.category {
+            Category::Primary => EntityCategory::None,
+            Category::Config => EntityCategory::Config,
+            Category::Diagnostic => EntityCategory::Diagnostic,
         });
         match entity.kind {
             Kind::Sensor {
@@ -549,6 +724,42 @@ impl<'a> Session<'a> {
                     ..Default::default()
                 },
             ),
+            Kind::TextSensor { device_class } => self.send(
+                message::LIST_ENTITIES_TEXT_SENSOR_RESPONSE,
+                &message::ListEntitiesTextSensorResponse {
+                    key: entity.key,
+                    name: &entity.name,
+                    device_class,
+                    entity_category,
+                    ..Default::default()
+                },
+            ),
+            Kind::Select { options } => {
+                let mut labels = [""; MAX_OPTIONS];
+                for (label, option) in labels.iter_mut().zip(&options) {
+                    *label = option;
+                }
+                self.send(
+                    message::LIST_ENTITIES_SELECT_RESPONSE,
+                    &message::ListEntitiesSelectResponse {
+                        key: entity.key,
+                        name: &entity.name,
+                        options: Repeated::from_slice(&labels[..options.len()]),
+                        entity_category,
+                        ..Default::default()
+                    },
+                )
+            }
+            Kind::Text { max_length } => self.send(
+                message::LIST_ENTITIES_TEXT_RESPONSE,
+                &message::ListEntitiesTextResponse {
+                    key: entity.key,
+                    name: &entity.name,
+                    entity_category,
+                    max_length,
+                    ..Default::default()
+                },
+            ),
         }
     }
 
@@ -561,26 +772,42 @@ impl<'a> Session<'a> {
             end,
         };
         let reading = entities.reading(next)?;
-        match reading.value {
-            Value::Sensor(value) => self.send(
-                message::SENSOR_STATE_RESPONSE,
-                &message::SensorStateResponse {
-                    key: reading.key,
-                    state: value.unwrap_or_default(),
-                    missing_state: value.is_none(),
-                    ..Default::default()
-                },
-            ),
-            Value::BinarySensor(value) => self.send(
-                message::BINARY_SENSOR_STATE_RESPONSE,
-                &message::BinarySensorStateResponse {
-                    key: reading.key,
-                    state: value.unwrap_or_default(),
-                    missing_state: value.is_none(),
-                    ..Default::default()
-                },
-            ),
-        }
+        let (id, text) = match reading.value {
+            Value::Sensor(value) => {
+                return self.send(
+                    message::SENSOR_STATE_RESPONSE,
+                    &message::SensorStateResponse {
+                        key: reading.key,
+                        state: value.unwrap_or_default(),
+                        missing_state: value.is_none(),
+                        ..Default::default()
+                    },
+                );
+            }
+            Value::BinarySensor(value) => {
+                return self.send(
+                    message::BINARY_SENSOR_STATE_RESPONSE,
+                    &message::BinarySensorStateResponse {
+                        key: reading.key,
+                        state: value.unwrap_or_default(),
+                        missing_state: value.is_none(),
+                        ..Default::default()
+                    },
+                );
+            }
+            Value::TextSensor(text) => (message::TEXT_SENSOR_STATE_RESPONSE, text),
+            Value::Select(text) => (message::SELECT_STATE_RESPONSE, text),
+            Value::Text(text) => (message::TEXT_STATE_RESPONSE, text),
+        };
+        self.send(
+            id,
+            &message::TextStateResponse {
+                key: reading.key,
+                state: text.as_deref().unwrap_or_default(),
+                missing_state: text.is_none(),
+                ..Default::default()
+            },
+        )
     }
 
     fn write_server_hello(&mut self) -> Option<usize> {
@@ -687,6 +914,24 @@ impl<'a> Session<'a> {
     }
 }
 
+/// The command in a select or text command request; `None` if it does not decode or its text is
+/// too long to be any option or text of the device.
+fn read_command(id: u16, data: &[u8]) -> Option<Command> {
+    let request = message::TextCommandRequest::decode(data).ok()?;
+    let text = Text::try_from(request.state).ok()?;
+    Some(if id == message::SELECT_COMMAND_REQUEST {
+        Command::Select {
+            key: request.key,
+            option: text,
+        }
+    } else {
+        Command::Text {
+            key: request.key,
+            text,
+        }
+    })
+}
+
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         if let Some(psk) = &mut self.psk {
@@ -704,7 +949,7 @@ impl Drop for Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entity::{Entity, Reading, StateClass};
+    use crate::entity::{Entity, Options, Reading, StateClass};
 
     const IDENTITY: Identity = Identity {
         name: "relay",
@@ -713,56 +958,96 @@ mod tests {
         manufacturer: "M5Stack",
         model: "Unit C6L",
         version: "0.1.0",
+        wizard: WIZARD,
     };
+    const WIZARD: &str = r#"{"version":1,"pages":[{"title":"Relay","description":"Hello"}]}"#;
     const KEY: [u8; 32] = [7; 32];
 
-    struct Fake(std::vec::Vec<(Entity, Value)>);
+    struct Fake {
+        entities: std::vec::Vec<(Entity, Value)>,
+        layout: u32,
+    }
 
     impl Fake {
         fn new(values: &[Value]) -> Self {
-            Self(
-                values
+            Self {
+                layout: 0,
+                entities: values
                     .iter()
                     .enumerate()
                     .map(|(index, value)| {
-                        let kind = match value {
-                            Value::Sensor(_) => Kind::Sensor {
-                                unit: "C",
-                                accuracy_decimals: 1,
-                                device_class: "temperature",
-                                state_class: StateClass::Measurement,
-                            },
-                            Value::BinarySensor(_) => Kind::BinarySensor {
-                                device_class: "moisture",
-                            },
+                        let (kind, category) = match value {
+                            Value::Sensor(_) => (
+                                Kind::Sensor {
+                                    unit: "C",
+                                    accuracy_decimals: 1,
+                                    device_class: "temperature",
+                                    state_class: StateClass::Measurement,
+                                },
+                                Category::Primary,
+                            ),
+                            Value::BinarySensor(_) => (
+                                Kind::BinarySensor {
+                                    device_class: "moisture",
+                                },
+                                Category::Primary,
+                            ),
+                            Value::TextSensor(_) => (
+                                Kind::TextSensor {
+                                    device_class: "timestamp",
+                                },
+                                Category::Diagnostic,
+                            ),
+                            Value::Select(_) => (
+                                Kind::Select {
+                                    options: Options::from_slice(&[
+                                        String::try_from("None").unwrap(),
+                                        String::try_from("A 000001").unwrap(),
+                                    ])
+                                    .unwrap(),
+                                },
+                                Category::Config,
+                            ),
+                            Value::Text(_) => (Kind::Text { max_length: 22 }, Category::Config),
                         };
                         let entity = Entity {
                             key: 100 + index as u32,
-                            name: String::try_from(["First", "Second", "Third"][index]).unwrap(),
-                            diagnostic: index == 1,
+                            name: String::try_from(
+                                ["First", "Second", "Third", "Fourth", "Fifth"][index],
+                            )
+                            .unwrap(),
+                            category: if index == 1 {
+                                Category::Diagnostic
+                            } else {
+                                category
+                            },
                             kind,
                         };
-                        (entity, *value)
+                        (entity, value.clone())
                     })
                     .collect(),
-            )
+            }
         }
     }
 
     impl Entities for Fake {
         fn count(&self) -> usize {
-            self.0.len()
+            self.entities.len()
         }
 
         fn entity(&self, index: usize) -> Option<Entity> {
-            self.0.get(index).map(|(entity, _)| entity.clone())
+            self.entities.get(index).map(|(entity, _)| entity.clone())
         }
 
         fn reading(&self, index: usize) -> Option<Reading> {
-            self.0.get(index).map(|(entity, value)| Reading {
+            self.entities.get(index).map(|(entity, value)| Reading {
                 key: entity.key,
-                value: *value,
+                value: value.clone(),
             })
+        }
+
+        fn layout(&self) -> u32 {
+            self.layout
         }
     }
 
@@ -1017,9 +1302,12 @@ mod tests {
         );
         client.messages(&drain(&mut session, &entities()));
 
-        let more = Fake::new(&[Value::Sensor(None); 3]);
-        let mut more = more;
-        more.0.push(entities().0[0].clone());
+        let mut more = Fake::new(&[
+            Value::Sensor(None),
+            Value::Sensor(None),
+            Value::Sensor(None),
+        ]);
+        more.entities.push(entities().entities[0].clone());
         session.request_states();
         let messages = client.messages(&drain(&mut session, &more));
         assert_eq!(messages.len(), 1);
@@ -1326,6 +1614,426 @@ mod tests {
         );
         let frames = drain(&mut session, &entities);
         assert_eq!(client.message(&frames[0]).0, message::DISCONNECT_RESPONSE);
+        assert!(session.is_closed());
+    }
+
+    /// Asks for the capabilities and reports whether they announce a wizard.
+    fn announces_wizard(client: &mut Client, session: &mut Session) -> bool {
+        feed(
+            session,
+            &client.frame(message::DEVICE_CAPABILITIES_REQUEST, &[]),
+        );
+        let frames = drain(session, &entities());
+        assert_eq!(frames.len(), 1);
+        let (id, body) = client.message(&frames[0]);
+        assert_eq!(id, message::DEVICE_CAPABILITIES_RESPONSE);
+        let capabilities = message::DeviceCapabilitiesResponse::decode(&body).unwrap();
+        capabilities.wizard.is_some_and(|wizard| wizard.configured)
+    }
+
+    #[test]
+    fn capabilities_announce_the_wizard_to_clients_that_proved_the_key() {
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+        assert!(announces_wizard(&mut client, &mut session));
+
+        let without = Identity {
+            wizard: "",
+            ..IDENTITY
+        };
+        let mut session = Session::encrypted(&without, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+        assert!(!announces_wizard(&mut client, &mut session));
+    }
+
+    #[test]
+    fn unprovisioned_session_has_no_capabilities_and_no_wizard() {
+        let entities = entities();
+        let mut session = Session::unprovisioned(&IDENTITY, [9; 32]);
+        feed(
+            &mut session,
+            &plain_frame(message::DEVICE_CAPABILITIES_REQUEST, &[]),
+        );
+        let frames = drain(&mut session, &entities);
+        assert_eq!(
+            plain_message(&frames[0]),
+            (message::DEVICE_CAPABILITIES_RESPONSE, vec![])
+        );
+
+        feed(
+            &mut session,
+            &plain_frame(message::DEVICE_WIZARD_REQUEST, &[]),
+        );
+        assert!(drain(&mut session, &entities).is_empty());
+        assert!(!session.is_closed());
+    }
+
+    #[test]
+    fn wizard_is_sent_as_a_zstd_frame() {
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+        feed(
+            &mut session,
+            &client.frame(message::DEVICE_WIZARD_REQUEST, &[]),
+        );
+        let frames = drain(&mut session, &entities());
+        assert_eq!(frames.len(), 1);
+        let (id, body) = client.message(&frames[0]);
+        assert_eq!(id, message::DEVICE_WIZARD_RESPONSE);
+
+        // The field `data`: its tag, a one byte length and the frame.
+        let frame = &body[2..];
+        assert_eq!(body[..2], [0x0a, u8::try_from(frame.len()).unwrap()]);
+        assert_eq!(frame[..4], [0x28, 0xb5, 0x2f, 0xfd]);
+        assert!(frame.ends_with(WIZARD.as_bytes()));
+        assert_eq!(frame.len(), WIZARD.len() + 9);
+    }
+
+    #[test]
+    fn the_longest_wizard_fits_and_a_longer_one_is_not_offered() {
+        let longest = "x".repeat(MAX_WIZARD_LEN);
+        let identity = Identity {
+            wizard: &longest,
+            ..IDENTITY
+        };
+        let mut session = Session::encrypted(&identity, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+        feed(
+            &mut session,
+            &client.frame(message::DEVICE_WIZARD_REQUEST, &[]),
+        );
+        let frames = drain(&mut session, &entities());
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].len() <= TX_CAPACITY);
+        assert_eq!(
+            client.message(&frames[0]).0,
+            message::DEVICE_WIZARD_RESPONSE
+        );
+        assert!(!session.is_closed());
+
+        let too_long = "x".repeat(MAX_WIZARD_LEN + 1);
+        let identity = Identity {
+            wizard: &too_long,
+            ..IDENTITY
+        };
+        let mut session = Session::encrypted(&identity, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+        assert!(!announces_wizard(&mut client, &mut session));
+        feed(
+            &mut session,
+            &client.frame(message::DEVICE_WIZARD_REQUEST, &[]),
+        );
+        assert!(drain(&mut session, &entities()).is_empty());
+    }
+
+    fn time_response(epoch: u32) -> std::vec::Vec<u8> {
+        // As Home Assistant sends it: the epoch and the zone name.
+        [&[0x0d][..], &epoch.to_le_bytes(), &[0x12, 3], b"UTC"].concat()
+    }
+
+    #[test]
+    fn time_is_requested_after_the_hello_and_handed_out_once() {
+        let entities = entities();
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+
+        session.request_time();
+        assert!(drain(&mut session, &entities).is_empty());
+
+        feed(&mut session, &client.frame(message::HELLO_REQUEST, &[]));
+        let messages = client.messages(&drain(&mut session, &entities));
+        let ids: std::vec::Vec<u16> = messages.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, [message::HELLO_RESPONSE, message::GET_TIME_REQUEST]);
+        assert!(messages[1].1.is_empty());
+        assert!(drain(&mut session, &entities).is_empty());
+
+        assert_eq!(session.take_time(), None);
+        feed(
+            &mut session,
+            &client.frame(message::GET_TIME_RESPONSE, &time_response(1_700_000_000)),
+        );
+        assert!(drain(&mut session, &entities).is_empty());
+        assert_eq!(session.take_time(), Some(1_700_000_000));
+        assert_eq!(session.take_time(), None);
+    }
+
+    #[test]
+    fn unusable_time_responses_are_ignored() {
+        let entities = entities();
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+        for body in [time_response(0), vec![0x0d, 1], vec![]] {
+            feed(
+                &mut session,
+                &client.frame(message::GET_TIME_RESPONSE, &body),
+            );
+            assert!(drain(&mut session, &entities).is_empty());
+            assert_eq!(session.take_time(), None);
+        }
+        assert!(!session.is_closed());
+    }
+
+    #[test]
+    fn unprovisioned_session_neither_asks_for_nor_accepts_the_time() {
+        let entities = entities();
+        let mut session = Session::unprovisioned(&IDENTITY, [9; 32]);
+        session.request_time();
+        feed(&mut session, &plain_frame(message::HELLO_REQUEST, &[]));
+        assert_eq!(
+            plain_ids(&drain(&mut session, &entities)),
+            [message::HELLO_RESPONSE]
+        );
+
+        feed(
+            &mut session,
+            &plain_frame(message::GET_TIME_RESPONSE, &time_response(1_700_000_000)),
+        );
+        assert!(drain(&mut session, &entities).is_empty());
+        assert_eq!(session.take_time(), None);
+    }
+
+    fn command_body(key: u32, state: &str) -> std::vec::Vec<u8> {
+        [
+            &[0x0d][..],
+            &key.to_le_bytes(),
+            &[0x12, state.len() as u8],
+            state.as_bytes(),
+        ]
+        .concat()
+    }
+
+    fn settings() -> Fake {
+        Fake::new(&[
+            Value::Sensor(Some(21.5)),
+            Value::TextSensor(Some(Text::try_from("2026-01-02T03:04:05+00:00").unwrap())),
+            Value::Select(Some(Text::try_from("None").unwrap())),
+            Value::Text(Some(Text::try_from("Weather relay").unwrap())),
+            Value::TextSensor(None),
+        ])
+    }
+
+    #[test]
+    fn text_sensors_selects_and_texts_are_listed_and_stated() {
+        let entities = settings();
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+
+        feed(
+            &mut session,
+            &client.frame(message::LIST_ENTITIES_REQUEST, &[]),
+        );
+        let listing = client.messages(&drain(&mut session, &entities));
+        let ids: std::vec::Vec<u16> = listing.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            [
+                message::LIST_ENTITIES_SENSOR_RESPONSE,
+                message::LIST_ENTITIES_TEXT_SENSOR_RESPONSE,
+                message::LIST_ENTITIES_SELECT_RESPONSE,
+                message::LIST_ENTITIES_TEXT_RESPONSE,
+                message::LIST_ENTITIES_TEXT_SENSOR_RESPONSE,
+                message::LIST_ENTITIES_DONE_RESPONSE,
+            ]
+        );
+        let seen = message::ListEntitiesTextSensorResponse::decode(&listing[1].1).unwrap();
+        assert_eq!((seen.key, seen.device_class), (101, "timestamp"));
+        assert_eq!(
+            seen.entity_category,
+            EnumValue::Known(EntityCategory::Diagnostic)
+        );
+        let select = message::ListEntitiesSelectResponse::decode(&listing[2].1).unwrap();
+        let options: std::vec::Vec<&str> = select.options.iter().map(Result::unwrap).collect();
+        assert_eq!(options, ["None", "A 000001"]);
+        assert_eq!(
+            select.entity_category,
+            EnumValue::Known(EntityCategory::Config)
+        );
+        let text = message::ListEntitiesTextResponse::decode(&listing[3].1).unwrap();
+        assert_eq!((text.key, text.max_length), (103, 22));
+
+        feed(
+            &mut session,
+            &client.frame(message::SUBSCRIBE_STATES_REQUEST, &[]),
+        );
+        let states = client.messages(&drain(&mut session, &entities));
+        let ids: std::vec::Vec<u16> = states.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            [
+                message::SENSOR_STATE_RESPONSE,
+                message::TEXT_SENSOR_STATE_RESPONSE,
+                message::SELECT_STATE_RESPONSE,
+                message::TEXT_STATE_RESPONSE,
+                message::TEXT_SENSOR_STATE_RESPONSE,
+            ]
+        );
+        let seen = message::TextStateResponse::decode(&states[1].1).unwrap();
+        assert_eq!(
+            (seen.key, seen.state, seen.missing_state),
+            (101, "2026-01-02T03:04:05+00:00", false)
+        );
+        let missing = message::TextStateResponse::decode(&states[4].1).unwrap();
+        assert!(missing.missing_state);
+    }
+
+    #[test]
+    fn commands_are_handed_out_and_hold_back_later_requests() {
+        let entities = settings();
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+
+        feed(
+            &mut session,
+            &[
+                client.frame(
+                    message::SELECT_COMMAND_REQUEST,
+                    &command_body(102, "A 000001"),
+                ),
+                client.frame(message::TEXT_COMMAND_REQUEST, &command_body(103, "Garden")),
+                client.frame(message::PING_REQUEST, &[]),
+            ]
+            .concat(),
+        );
+        assert!(drain(&mut session, &entities).is_empty());
+        assert_eq!(
+            session.take_command(),
+            Some(Command::Select {
+                key: 102,
+                option: Text::try_from("A 000001").unwrap()
+            })
+        );
+        assert_eq!(session.take_command(), None);
+        assert!(drain(&mut session, &entities).is_empty());
+        assert_eq!(
+            session.take_command(),
+            Some(Command::Text {
+                key: 103,
+                text: Text::try_from("Garden").unwrap()
+            })
+        );
+        let frames = drain(&mut session, &entities);
+        assert_eq!(client.message(&frames[0]).0, message::PING_RESPONSE);
+        assert_eq!(session.take_command(), None);
+    }
+
+    #[test]
+    fn commands_that_cannot_be_read_or_come_from_unproven_clients_are_ignored() {
+        let entities = settings();
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+        let too_long = "x".repeat(49);
+        feed(
+            &mut session,
+            &[
+                client.frame(message::TEXT_COMMAND_REQUEST, &command_body(103, &too_long)),
+                client.frame(message::SELECT_COMMAND_REQUEST, &[0x12]),
+                client.frame(message::PING_REQUEST, &[]),
+            ]
+            .concat(),
+        );
+        let frames = drain(&mut session, &entities);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(session.take_command(), None);
+        assert!(!session.is_closed());
+
+        let mut session = Session::unprovisioned(&IDENTITY, [9; 32]);
+        feed(
+            &mut session,
+            &plain_frame(message::TEXT_COMMAND_REQUEST, &command_body(103, "Garden")),
+        );
+        assert!(drain(&mut session, &entities).is_empty());
+        assert_eq!(session.take_command(), None);
+    }
+
+    #[test]
+    fn log_lines_go_to_subscribers_up_to_their_level() {
+        let entities = entities();
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+        assert_eq!(session.log_level(), LogLevel::None);
+        assert!(session.log_frame(LogLevel::Error, b"early").is_none());
+
+        feed(
+            &mut session,
+            &client.frame(message::SUBSCRIBE_LOGS_REQUEST, &[0x08, 3]),
+        );
+        assert!(drain(&mut session, &entities).is_empty());
+        assert_eq!(session.log_level(), LogLevel::Info);
+        assert!(session.log_frame(LogLevel::Debug, b"too verbose").is_none());
+        assert!(session.log_frame(LogLevel::None, b"no level").is_none());
+
+        let frame = session.log_frame(LogLevel::Warn, b"hi").unwrap().to_vec();
+        assert_eq!(
+            client.message(&frame),
+            (
+                message::SUBSCRIBE_LOGS_RESPONSE,
+                vec![0x08, 2, 0x1a, 2, b'h', b'i']
+            )
+        );
+
+        let long = [b'x'; MAX_LOG_LEN + 50];
+        let frame = session.log_frame(LogLevel::Info, &long).unwrap().to_vec();
+        let (_, body) = client.message(&frame);
+        let line = message::SubscribeLogsResponse::decode(&body).unwrap();
+        assert_eq!(line.message.len(), MAX_LOG_LEN);
+
+        // A client may unsubscribe.
+        feed(
+            &mut session,
+            &client.frame(message::SUBSCRIBE_LOGS_REQUEST, &[]),
+        );
+        drain(&mut session, &entities);
+        assert!(session.log_frame(LogLevel::Error, b"late").is_none());
+    }
+
+    #[test]
+    fn unprovisioned_sessions_send_no_logs() {
+        let mut session = Session::unprovisioned(&IDENTITY, [9; 32]);
+        feed(
+            &mut session,
+            &plain_frame(message::SUBSCRIBE_LOGS_REQUEST, &[0x08, 7]),
+        );
+        assert!(drain(&mut session, &entities()).is_empty());
+        assert_eq!(session.log_level(), LogLevel::None);
+        assert!(session.log_frame(LogLevel::Error, b"secret").is_none());
+    }
+
+    #[test]
+    fn a_changed_layout_disconnects_the_client_so_that_it_lists_again() {
+        let mut entities = settings();
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+        feed(
+            &mut session,
+            &client.frame(message::LIST_ENTITIES_REQUEST, &[]),
+        );
+        client.messages(&drain(&mut session, &entities));
+        feed(
+            &mut session,
+            &client.frame(message::SUBSCRIBE_STATES_REQUEST, &[]),
+        );
+        client.messages(&drain(&mut session, &entities));
+
+        session.request_states();
+        assert_eq!(client.messages(&drain(&mut session, &entities)).len(), 5);
+
+        entities.layout = 1;
+        session.request_states();
+        let messages = client.messages(&drain(&mut session, &entities));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, message::DISCONNECT_REQUEST);
         assert!(session.is_closed());
     }
 

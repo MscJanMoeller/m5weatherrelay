@@ -2,8 +2,8 @@
 //! the network stack, but decides nothing; connection policy lives in `Service` and `State`.
 
 use super::messages::{AccessPoint, AccessPoints, AuthMode, ScanError};
-use crate::log;
 use crate::services::settings::WifiCredentials;
+use crate::{log, log_warn};
 use embassy_futures::select::{Either, select};
 use embassy_net::Stack;
 use embassy_time::{Duration, WithTimeout};
@@ -48,6 +48,11 @@ impl Wlan {
         self.controller.is_connected()
     }
 
+    /// The signal strength of the access point in dBm, if associated.
+    pub fn rssi(&self) -> Option<i32> {
+        self.controller.rssi().ok()
+    }
+
     /// Resolves, after logging the cause, once the link or its IPv4
     /// configuration is lost.
     pub async fn wait_for_link_loss(&mut self) {
@@ -57,8 +62,8 @@ impl Wlan {
         )
         .await
         {
-            Either::First(reason) => log!("Wi-Fi: disconnected: {:?}", reason),
-            Either::Second(()) => log!("Wi-Fi: IPv4 configuration lost"),
+            Either::First(reason) => log_warn!("Wi-Fi: disconnected: {:?}", reason),
+            Either::Second(()) => log_warn!("Wi-Fi: IPv4 configuration lost"),
         }
     }
 
@@ -70,7 +75,7 @@ impl Wlan {
         if !self.is_online()
             && let Err(error) = self.disconnect().await
         {
-            log!("Wi-Fi: cannot prepare scan: {:?}", error);
+            log_warn!("Wi-Fi: cannot prepare scan: {:?}", error);
             return Err(ScanError);
         }
         let mut found = match self
@@ -81,7 +86,7 @@ impl Wlan {
         {
             Ok(Ok(found)) => found,
             other => {
-                log!("Wi-Fi: scan failed: {:?}", other);
+                log_warn!("Wi-Fi: scan failed: {:?}", other);
                 return Err(ScanError);
             }
         };

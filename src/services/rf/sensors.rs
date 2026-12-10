@@ -1,9 +1,33 @@
 //! Application-level composition of RF profiles and sensor decoders.
 
+use rf_sensor::{SensorModelKey, model::DeviceId};
+
+use crate::services::settings::SensorId;
+
 rf_sensor::sensor_registry! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     profiles: [&rf_ecowitt::profiles::RF_PROFILES],
     models: [Ws90 => rf_ecowitt::Ws90],
+}
+
+/// The sensor a stored identity names, or `None` if this build has no such model.
+pub fn resolve_sensor(sensor: &SensorId) -> Option<DeviceId> {
+    registry()
+        .ok()?
+        .models()
+        .find(|model| model.vendor == sensor.vendor() && model.model_id == sensor.model_id())
+        .map(|model| DeviceId {
+            model: SensorModelKey {
+                vendor: model.vendor,
+                model_id: model.model_id,
+            },
+            device: sensor.device(),
+        })
+}
+
+/// The identity to store for a sensor, or `None` if a name is too long to store.
+pub fn sensor_identity(id: DeviceId) -> Option<SensorId> {
+    SensorId::new(id.model.vendor, id.model.model_id, id.device)
 }
 
 /// The profile the firmware listens on: 868 MHz unless a `ws90-*` feature
@@ -26,6 +50,25 @@ mod tests {
     fn the_selected_firmware_profile_is_registered() {
         let profile = registry().unwrap().select_profile(PROFILE_ID).unwrap();
         assert_eq!(profile.id(), PROFILE_ID);
+    }
+
+    #[test]
+    fn a_stored_identity_resolves_to_its_registered_model_and_back() {
+        let stored =
+            SensorId::new(rf_ecowitt::VENDOR, rf_ecowitt::WS90_MODEL_ID, 0x01136c).unwrap();
+        let id = resolve_sensor(&stored).unwrap();
+        assert_eq!(id.model.vendor, rf_ecowitt::VENDOR);
+        assert_eq!(id.model.model_id, rf_ecowitt::WS90_MODEL_ID);
+        assert_eq!(id.device, 0x01136c);
+        assert_eq!(sensor_identity(id), Some(stored));
+        assert_eq!(
+            resolve_sensor(&SensorId::new(rf_ecowitt::VENDOR, "ws91", 1).unwrap()),
+            None
+        );
+        assert_eq!(
+            resolve_sensor(&SensorId::new("Other", rf_ecowitt::WS90_MODEL_ID, 1).unwrap()),
+            None
+        );
     }
 }
 

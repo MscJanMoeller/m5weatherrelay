@@ -14,6 +14,10 @@ pub const CORE_LEN: usize = 32;
 pub const RECORD_LEN: usize = 39;
 pub const RADIO_LEN: usize = 64;
 
+/// The WS90 transmits about every 8.8 s; this tolerates about seven missed packets before
+/// its values count as stale.
+pub const STALE_AFTER: core::time::Duration = core::time::Duration::from_secs(60);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Integrity {
     Core,

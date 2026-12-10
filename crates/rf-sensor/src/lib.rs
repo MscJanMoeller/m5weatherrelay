@@ -4,6 +4,7 @@
 pub mod model;
 mod profile;
 mod sensor_registry;
+use core::time::Duration;
 pub use profile::{CrcConfig, CrcLength, FskSettings, WhiteningConfig};
 
 /// A decoder's packet recognition and validation result.
@@ -67,6 +68,9 @@ pub trait Decoder {
     const PROFILES: &'static [&'static str];
     /// Unique measurements this model supports, independently of any packet.
     const CAPABILITIES: &'static [model::MeasurementKind];
+    /// How long a device of this model may stay silent before its values are considered
+    /// stale: a few of its transmit intervals. `None` if the model's interval is not known.
+    const STALE_AFTER: Option<Duration>;
 
     fn decode(payload: &[u8]) -> Result<Self::SensorData, DecodeError>;
 }
@@ -88,6 +92,8 @@ pub struct SensorModelDefinition<S> {
     pub profiles: &'static [&'static str],
     /// Unique measurements this model supports, independently of any packet.
     pub capabilities: &'static [model::MeasurementKind],
+    /// As [`Decoder::STALE_AFTER`].
+    pub stale_after: Option<Duration>,
     /// Has the contract of [`Decoder::decode`].
     pub decode: fn(&[u8]) -> Result<S, DecodeError>,
 }
@@ -119,6 +125,7 @@ impl<S> SensorModelDefinition<S> {
             model_id: D::MODEL_ID,
             profiles: D::PROFILES,
             capabilities: D::CAPABILITIES,
+            stale_after: D::STALE_AFTER,
             decode,
         }
     }
@@ -179,6 +186,8 @@ pub struct Decoded<S> {
     pub model: SensorModelKey,
     /// The model's declared measurements, as in [`SensorModelDefinition::capabilities`].
     pub capabilities: &'static [model::MeasurementKind],
+    /// The model's staleness timeout, as in [`SensorModelDefinition::stale_after`].
+    pub stale_after: Option<Duration>,
     pub data: S,
 }
 
@@ -342,6 +351,7 @@ impl<S> RfProfile<S> {
                         first = Some(Decoded {
                             model: id,
                             capabilities: model.capabilities,
+                            stale_after: model.stale_after,
                             data,
                         });
                     } else if second.is_none() {

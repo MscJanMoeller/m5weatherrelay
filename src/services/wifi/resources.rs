@@ -1,7 +1,11 @@
 //! The statically allocated communication primitives of the Wi-Fi service.
 
+use core::cell::Cell;
+
 use embassy_sync::{
-    blocking_mutex::raw::CriticalSectionRawMutex as Raw, channel::Channel, signal::Signal,
+    blocking_mutex::{Mutex, raw::CriticalSectionRawMutex as Raw},
+    channel::Channel,
+    signal::Signal,
     watch::Watch,
 };
 
@@ -18,6 +22,9 @@ pub struct Resources {
     pub(super) start: Signal<Raw, Option<WifiCredentials>>,
     /// Whether the device is connected and holds an IPv4 configuration.
     pub(super) link: Watch<Raw, bool, LINK_READERS>,
+    /// The signal strength in dBm, refreshed while connected. A reading, not an event, so
+    /// readers sample it.
+    pub(super) signal: Mutex<Raw, Cell<Option<i32>>>,
     /// Credentials from the user; they take over from whatever the service is doing.
     pub(super) submissions: Channel<Raw, WifiCredentials, 1>,
     pub(super) outcome: Signal<Raw, SubmissionOutcome>,
@@ -30,6 +37,7 @@ impl Resources {
             ready: Ready::new(),
             start: Signal::new(),
             link: Watch::new_with(false),
+            signal: Mutex::new(Cell::new(None)),
             submissions: Channel::new(),
             outcome: Signal::new(),
             scans: Call::new(),

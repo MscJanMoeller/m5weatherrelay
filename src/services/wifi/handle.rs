@@ -1,5 +1,7 @@
 //! The public API of the Wi-Fi service.
 
+use core::cell::Cell;
+
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex as Raw, watch::Receiver};
 
 use super::{
@@ -33,6 +35,11 @@ impl WifiHandle {
     /// Whether the device is connected and holds an IPv4 configuration.
     pub fn is_connected(&self) -> bool {
         self.0.link.try_get().unwrap_or(false)
+    }
+
+    /// The signal strength of the access point in dBm; `None` while not connected.
+    pub fn signal_dbm(&self) -> Option<i32> {
+        self.0.signal.lock(Cell::get)
     }
 
     /// A reader of the link state; the number of readers is limited.

@@ -30,7 +30,8 @@ or individual packets. Build with `--features verbose-rf-logs` to log packet
 counts, DIO1, received bytes, RSSI and decoded values. Errors and newly
 discovered devices remain visible without that feature. Every log line starts with the
 time since boot as `[seconds.millis]`, so the order and spacing of events from different
-services can be read from the serial output. The decoder has been tested against a
+services can be read from the serial output. Warnings and errors are marked `WARN` and
+`ERROR`, and Home Assistant can show the log of the relay (see below). The decoder has been tested against a
 capture from the separate bring-up project. The user has also reported
 successful WS90 reception and decoding with the Rust firmware on hardware;
 three reported packets are included in the decoder regression tests. The
@@ -41,10 +42,13 @@ control either LED.
 
 ### Testing the HMI
 
-The home screen is configured for the Ecowitt WS90 with ID `0x01136c`
-(70508). To select another sensor, receive a valid packet and note the line such as
-`Measurements: 02 = Ecowitt ws90 device 0x0001136c` in the serial monitor. Set
-`home_sensor` in [main.rs](src/main.rs) to that sensor's complete
+The home screen shows the **home sensor**. Choose it in Home Assistant with the
+**Home sensor** setting (see below), which the relay stores; it offers the sensors the
+relay has received so far, and *None*. Until you choose, the relay uses the
+sensor set in [main.rs](src/main.rs) as the default, the Ecowitt WS90 with ID `0x01136c`
+(70508). To make another sensor the default, receive a valid packet and note the
+line such as `Measurements: 02 = Ecowitt ws90 device 0x0001136c` in the serial
+monitor. Set `home_sensor` in [main.rs](src/main.rs) to that sensor's complete
 identity, then rebuild and flash. For example, using the ID above:
 
 ```rust
@@ -58,22 +62,22 @@ let home_sensor = Some(DeviceId {
 ```
 
 Use the identity actually printed for your sensor; transmitted IDs can change
-after re-pairing. Until the configured sensor is received, home shows `--`.
-If `home_sensor` is set to `None`, home shows `SET HOME`.
+after re-pairing. Until the home sensor is received, home shows `--`.
+If there is no home sensor, home shows `SET HOME`.
 The button advances through climate, wind, rain/sun and power pages; hold it
 for at least 800 ms to return home. Pages are grouped by measurement type,
 with a two-character device alias on each row. Home is `01`; other devices
 receive aliases in discovery order, and the monitor prints the mapping.
 Home's temperature and humidity are not repeated on climate pages.
 
-The firmware stores at most 16 devices, reserving a slot for a configured home
+The firmware stores at most 16 devices, reserving a slot for the home
 sensor; capacity errors are reported in the monitor. Omitted values display
 `--`. The character after the alias is the freshness of that sensor: blank
-when a packet arrived within `stale_after_ms`, `!` when none did (its values
+when a packet arrived within the sensor model's timeout, `!` when none did (its values
 show `--` and are not sent to Home Assistant), and `?` when freshness is
-unknown. `?` appears only if `stale_after_ms` in [main.rs](src/main.rs) is
-`None`; the default is one minute (about seven transmit intervals of the WS90,
-which sends every 8.8 s), so adjust it to other sensors' transmit interval. The rain total is the sensor's counter,
+unknown. A model declares its timeout in its decoder crate; for the WS90 it is one
+minute (about seven transmit intervals, as it sends every 8.8 s) in
+[ws90.rs](crates/rf-ecowitt/src/ws90.rs). A model without one is always `?`. The rain total is the sensor's counter,
 not a rain rate or daily total; `rON`/`rOFF` is its rain-detection bit.
 The user has confirmed that the HMI works on hardware. The connectivity symbol
 now indicates whether Wi-Fi has an IPv4 configuration. The new Wi-Fi and
@@ -88,11 +92,37 @@ Home Assistant's built-in **ESPHome** integration should then discover it; you
 can also add it by host name or address. Each sensor the relay has received
 becomes one entity per measurement (temperature, humidity, wind speed, wind
 gust, wind direction, illuminance, UV index, rain total, rain, and the
-battery and supercapacitor voltages as diagnostics). Entities appear when the
+battery and supercapacitor voltages as diagnostics), and a **Last seen**
+diagnostic entity. Entities appear when the
 first packet of a sensor arrives; Home Assistant is disconnected once so that
 it lists them again. Values that are missing or older than the sensor's expiry
 are unavailable. Entity names and keys depend on the model and the sensor's
 device ID, so a sensor that is re-paired with a new ID becomes new entities.
+
+The ESPHome API has no timestamp for the state of an entity; Home Assistant
+stamps each change itself. **Last seen** is therefore an entity of its own, of
+the kind timestamp: the time the sensor's last packet arrived. It is unavailable
+until Home Assistant has told the relay the time (see below).
+
+The relay also reports itself, as part of the same device:
+
+| Entity | Kind | Meaning |
+| --- | --- | --- |
+| Home sensor | Configuration, a select | The sensor the display shows first: one of the sensors heard, or *None*. Stored. |
+| Device name | Configuration, a text | The friendly name that Home Assistant shows. Stored. |
+| Hostname | Configuration, a text | The host name of the relay, also its mDNS name. Stored. |
+| Uptime | Diagnostic, in seconds | Time since boot. |
+| Wi-Fi signal | Diagnostic, in dBm | Signal strength of the access point, refreshed every 10 s; unavailable while offline. |
+| IP address | Diagnostic | IPv4 address of the relay. |
+| Packets received | Diagnostic, a counter | Radio packets that updated the measurements of a sensor. |
+| Packets rejected | Diagnostic, a counter | Radio packets that no sensor could use (not recognized, invalid or dropped), and failed reads of the radio. |
+
+The two names are the ones Improv sets too (see below). An invalid value is
+refused with a warning in the log. The relay ends its connection
+after a change of the names, so that Home Assistant reads them again; a changed
+hostname changes the mDNS name too, so Home Assistant may need to find the device
+again, and the DHCP host name follows with the next Wi-Fi reconnect.
+Neither the Wi-Fi credentials nor the API key are offered as entities.
 
 The API has no password; Noise encryption with a pre-shared key protects it once
 a key is stored. Until then the relay is unprovisioned: it serves no
@@ -119,6 +149,27 @@ The API and the discovery are tested on a host against the Python
 `aioesphomeapi` client that Home Assistant uses, including the provisioning
 window and key handling. They have not yet been tried on hardware or with a
 running Home Assistant.
+
+The relay speaks API version 1.19. It answers the device capabilities and offers
+a device configuration wizard of three pages: what the relay does, its settings
+(the three configuration entities above) and its status (the diagnostics). Home
+Assistant's support for the wizard is still experimental, so it may not show it yet.
+The wizard names the entities by key, and not those of the sensors, which come
+and go. A connected, provisioned client is also asked for its
+time, on connecting and every 15 minutes, because the relay has no real-time
+clock; the time zone it reports is ignored. The time is kept so that the time
+a sensor was last heard can be turned into a Unix time for **Last seen**.
+
+The relay forwards its log to Home Assistant, which shows it in the device's
+log view. In the ESPHome integration's options, enable **Subscribe to logs from
+the device**. Home Assistant asks for the lines at its own logger level, which is
+*warning* by default, so set the `homeassistant.components.esphome` logger (or
+the whole logger) to *info* to see the other lines too. A subscription shows the lines logged after
+it starts. The relay buffers the last 24 lines, cuts lines longer than 240 bytes,
+and tells the client how many lines it dropped because the connection was too slow
+to keep up. The forwarded log is the serial log, so it also lists the nearby
+network names after a Wi-Fi scan (see below), and only a client that proved the API
+key receives it.
 
 ### Wi-Fi setup and configuration security
 

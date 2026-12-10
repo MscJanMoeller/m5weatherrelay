@@ -274,6 +274,7 @@ fn decodes_captured_record_and_padded_radio_packet() {
                 model_id: "ws90"
             },
             capabilities: &ws90::MEASUREMENT_CAPABILITIES,
+            stale_after: Some(ws90::STALE_AFTER),
             data: record.clone(),
         })
     );

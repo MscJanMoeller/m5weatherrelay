@@ -4,6 +4,8 @@
 pub mod profiles;
 pub mod ws90;
 
+use core::time::Duration;
+
 use rf_sensor::model::MeasurementKind;
 use rf_sensor::{DecodeError, InvalidReason, SensorModelDefinition};
 
@@ -64,6 +66,7 @@ impl rf_sensor::Decoder for Ws90 {
     const MODEL_ID: &'static str = WS90_MODEL_ID;
     const PROFILES: &'static [&'static str] = &profiles::WS90_PROFILE_IDS;
     const CAPABILITIES: &'static [MeasurementKind] = &ws90::MEASUREMENT_CAPABILITIES;
+    const STALE_AFTER: Option<Duration> = Some(ws90::STALE_AFTER);
 
     fn decode(payload: &[u8]) -> Result<ws90::SensorData, DecodeError> {
         match payload.first().copied() {

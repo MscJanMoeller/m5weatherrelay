@@ -1,3 +1,5 @@
+use core::time::Duration;
+
 use rf_sensor::model::MeasurementKind;
 use rf_sensor::{
     DecodeError, Decoded, Decoder, DispatchError, FskSettings, InvalidPacket, InvalidReason,
@@ -64,6 +66,7 @@ impl Decoder for VendorA {
     const MODEL_ID: &'static str = "shared-model";
     const PROFILES: &'static [&'static str] = &["shared"];
     const CAPABILITIES: &'static [MeasurementKind] = &[];
+    const STALE_AFTER: Option<Duration> = None;
 
     fn decode(bytes: &[u8]) -> Result<SensorData, DecodeError> {
         match bytes {
@@ -82,6 +85,7 @@ impl Decoder for VendorB {
     const MODEL_ID: &'static str = "shared-model";
     const PROFILES: &'static [&'static str] = &["shared"];
     const CAPABILITIES: &'static [MeasurementKind] = &[];
+    const STALE_AFTER: Option<Duration> = None;
 
     fn decode(bytes: &[u8]) -> Result<SensorData, DecodeError> {
         match bytes {
@@ -114,6 +118,7 @@ static MODELS: [SensorModelDefinition<SensorData>; 5] = [
         model_id: "other-model",
         profiles: &["other"],
         capabilities: &[],
+        stale_after: None,
         decode: decode_other,
     },
     SensorModelDefinition {
@@ -121,6 +126,7 @@ static MODELS: [SensorModelDefinition<SensorData>; 5] = [
         model_id: "overlap",
         profiles: &["shared"],
         capabilities: &[],
+        stale_after: None,
         decode: decode_other,
     },
     SensorModelDefinition {
@@ -128,6 +134,7 @@ static MODELS: [SensorModelDefinition<SensorData>; 5] = [
         model_id: "invalid",
         profiles: &["shared"],
         capabilities: &[],
+        stale_after: None,
         decode: decode_invalid,
     },
 ];
@@ -157,6 +164,7 @@ fn selected_profile_dispatches_all_compatible_vendors_and_devices() {
             Decoded {
                 model: model("Vendor A", "shared-model"),
                 capabilities: &[],
+                stale_after: None,
                 data: SensorData::VendorA(1),
             },
         ),
@@ -165,6 +173,7 @@ fn selected_profile_dispatches_all_compatible_vendors_and_devices() {
             Decoded {
                 model: model("Vendor A", "shared-model"),
                 capabilities: &[],
+                stale_after: None,
                 data: SensorData::VendorA(2),
             },
         ),
@@ -173,6 +182,7 @@ fn selected_profile_dispatches_all_compatible_vendors_and_devices() {
             Decoded {
                 model: model("Vendor B", "shared-model"),
                 capabilities: &[],
+                stale_after: None,
                 data: SensorData::VendorB(3),
             },
         ),
@@ -197,6 +207,7 @@ fn does_not_dispatch_models_for_another_profile_even_at_the_same_frequency() {
         Ok(Decoded {
             model: model("Vendor D", "overlap"),
             capabilities: &[],
+            stale_after: None,
             data: SensorData::Other(5),
         })
     );
@@ -209,6 +220,7 @@ fn does_not_dispatch_models_for_another_profile_even_at_the_same_frequency() {
         Ok(Decoded {
             model: model("Vendor C", "other-model"),
             capabilities: &[],
+            stale_after: None,
             data: SensorData::Other(5)
         })
     );
@@ -259,6 +271,7 @@ fn reports_invalid_candidates_even_when_another_model_succeeds() {
         Ok(Decoded {
             model: model("Vendor B", "shared-model"),
             capabilities: &[],
+            stale_after: None,
             data: SensorData::VendorB(9)
         })
     );
@@ -281,6 +294,7 @@ fn registry_entry_converts_decoder_data_and_reports_model_capabilities() {
         const MODEL_ID: &'static str = "converted";
         const PROFILES: &'static [&'static str] = &["converted"];
         const CAPABILITIES: &'static [MeasurementKind] = &[MeasurementKind::Temperature];
+        const STALE_AFTER: Option<Duration> = Some(Duration::from_secs(30));
 
         fn decode(bytes: &[u8]) -> Result<u8, DecodeError> {
             match bytes {
@@ -305,6 +319,7 @@ fn registry_entry_converts_decoder_data_and_reports_model_capabilities() {
         Ok(Decoded {
             model: model("Vendor G", "converted"),
             capabilities: &[MeasurementKind::Temperature],
+            stale_after: Some(Duration::from_secs(30)),
             data: SensorData::Other(7),
         })
     );
@@ -323,6 +338,7 @@ fn reports_decoder_length_error_with_model_identity() {
         model_id: "length-check",
         profiles: &["shared"],
         capabilities: &[],
+        stale_after: None,
         decode: wrong_length,
     }];
     let registry = TestRegistry::new(&PROFILE_LISTS, &LENGTH_CHECK).unwrap();
@@ -399,6 +415,7 @@ fn rejects_duplicate_profile_ids_and_duplicate_vendor_model_keys() {
             model_id: "same",
             profiles: &["shared"],
             capabilities: &[],
+            stale_after: None,
             decode: VendorA::decode,
         },
         SensorModelDefinition {
@@ -406,6 +423,7 @@ fn rejects_duplicate_profile_ids_and_duplicate_vendor_model_keys() {
             model_id: "same",
             profiles: &["other"],
             capabilities: &[],
+            stale_after: None,
             decode: VendorB::decode,
         },
     ];
@@ -435,6 +453,7 @@ fn rejects_unknown_or_repeated_model_profile_references() {
         model_id: "model",
         profiles: &["missing"],
         capabilities: &[],
+        stale_after: None,
         decode: VendorA::decode,
     }];
     static REPEATED: [SensorModelDefinition<SensorData>; 1] = [SensorModelDefinition {
@@ -442,6 +461,7 @@ fn rejects_unknown_or_repeated_model_profile_references() {
         model_id: "model",
         profiles: &["shared", "shared"],
         capabilities: &[],
+        stale_after: None,
         decode: VendorA::decode,
     }];
     assert!(matches!(
@@ -474,6 +494,7 @@ fn rejects_duplicate_measurement_capabilities() {
         model_id: "duplicate-capability",
         profiles: &["shared"],
         capabilities: &[TEMPERATURE, TEMPERATURE],
+        stale_after: None,
         decode: VendorA::decode,
     }];
     assert_eq!(
@@ -493,6 +514,7 @@ fn dispatches_a_model_for_each_profile_it_lists() {
             model_id: "other-model",
             profiles: &["other"],
             capabilities: &[],
+            stale_after: None,
             decode: decode_other,
         },
         SensorModelDefinition {
@@ -500,6 +522,7 @@ fn dispatches_a_model_for_each_profile_it_lists() {
             model_id: "both",
             profiles: &["shared", "other"],
             capabilities: &[],
+            stale_after: None,
             decode: VendorB::decode,
         },
     ];
@@ -516,6 +539,7 @@ fn dispatches_a_model_for_each_profile_it_lists() {
             Ok(Decoded {
                 model: model("Vendor F", "both"),
                 capabilities: &[],
+                stale_after: None,
                 data: SensorData::VendorB(7),
             })
         );
@@ -533,6 +557,7 @@ fn combines_the_profile_lists_of_several_vendors() {
         model_id: "model",
         profiles: &["vendor-profile"],
         capabilities: &[],
+        stale_after: None,
         decode: VendorA::decode,
     }];
     static BOTH_VENDORS: [&[RfProfileDefinition]; 2] = [&PROFILES, &VENDOR_PROFILES];

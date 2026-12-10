@@ -45,7 +45,11 @@ Current components:
   wires the radio's front end and the button, so the RF service switches the front
   end and the HMI service reads the button, each through its own `I2cDevice` on
   the shared I2C bus. `main` initializes the expander before any service runs, and
-  the RF service is the only one that writes its output register.
+  the RF service is the only one that writes its output register. `platform::log`
+  prints every log line with the time since boot and a severity (`log!`, `log_warn!`,
+  `log_error!`), and keeps the last ones in a ring (`platform::logbuf`, host-tested)
+  that any service can follow with a cursor of its own; the `esphome` service uses it
+  to forward the log.
 - "measurements" — `rf::Measurements` (in `services/rf/measurements.rs`), the latest validated snapshot
   of each sensor (up to 16 devices, a reserved slot and the alias `01` for the
   home sensor), with freshness and staleness, and a generation counter that
@@ -53,13 +57,29 @@ Current components:
   clone after every accepted update; the HMI and the Home Assistant API read
   the snapshots. It knows nothing about screens or protocols.
 - "entities" — `services/esphome/entities.rs`, the mapping from `measurements`
-  to the entities Home Assistant
-  sees (`MeasurementEntities`, an `esphome_api_embedded::Entities`). One entity
-  per capability of each device, in discovery order. Its name is the model, the
+  and the relay's own state to the entities Home Assistant
+  sees (`RelayEntities`, an `esphome_api_embedded::Entities`). For each device,
+  one entity per capability in discovery order, then a "Last seen" text sensor of
+  the device class timestamp (the API has no timestamp for the state of an
+  entity, so Home Assistant would stamp it itself). Its name is the model, the
   device ID and the kind; its key is an FNV-1a hash of vendor, model, device ID
-  and a fixed kind code, so keys survive restarts and re-ordering. The kind
-  codes, units, device classes and state classes are pinned by tests; never
-  renumber a code. Missing and stale values are reported as unavailable.
+  and a fixed kind code, so keys survive restarts and re-ordering. After the
+  devices come eight entities of the relay: the settings Home sensor (a select of
+  the sensors heard, plus *None*), Device name and Hostname (texts), and the
+  diagnostics Uptime, Wi-Fi signal, IP address and the counts of packets received
+  and rejected. Their keys hash a fixed code. The codes, units, device classes and
+  state classes are pinned by tests; never renumber a code. Missing and stale
+  values are reported as unavailable. `RelayEntities` is a snapshot made for each
+  look at the session, from borrowed state, and `interpret` turns a command of a
+  client into a `Change` (a home sensor or new names) or a `Refusal`; it changes
+  nothing. The select's options are labelled with the model and device ID, and
+  their hash is the `layout`, so the crate tells a client whose list is out of date
+  to list again. At most 16 sensors fit its 17 options with *None*.
+- "wizard" — `services/esphome/wizard.rs`, the JSON of the device configuration
+  wizard. Three pages: what the relay does, its settings and its status. It names
+  entities by key and platform, which a test of `entities` compares with the real
+  ones; the entities of the sensors are left out, as they come and go. The JSON is
+  sent as it is, so it must fit `MAX_WIZARD_LEN` (a test checks it).
 - "hmi" — the front-panel controller (`hmi::Controller`, in `hmi/controller.rs`), organized as
   events in, view out. `hmi::Event` is everything the other services can tell
   the panel (storage state, setup state, Wi-Fi link, find-me, reset result);
@@ -88,25 +108,44 @@ Current components:
   service's `Hardware`). The service's `mod.rs` is its only public surface: its
   submodules are private and it re-exports the handle, the types the handle
   exchanges, `Resources`, `Hardware` and `task`, so other services and `main`
-  never reach into a service by file path. Services talk to each other only
+  never reach into a service by file path. The one exception to the task is
+  `clock`, which has none. Services talk to each other only
   through handles:
   - `settings` — sole owner of flash and the HMAC peripheral and of the
     `Storage`. Loads the settings at startup, serializes saves and confirmed
     resets through a request/reply `Call`, and publishes the current
-    `DeviceNames`, the API key and the `StorageStatus` as `Watch`es. The API
+    `DeviceNames`, the API key, the `HomeSensor` and the `StorageStatus` as
+    `Watch`es. The home sensor is the identity (vendor, model, device ID) of the sensor the
+    display and the alias `01` follow; it is stored as an option, so that a choice of
+    *None* differs from never having chosen, in which case `rf::Config` supplies the
+    default. The API
     key is replaced by compare-and-set, so a session that does not hold the
     current key cannot replace it. `loaded_wifi` delivers the stored
     credentials once.
+  - `clock` — the wall clock. The device has no real-time
+    clock, so an API
+    client's time is paired with the monotonic time at which it arrived
+    (`clock::WallClock`, host-tested). Whoever holds a monotonic time, such as
+    `rf::Device::last_seen_ms`, asks `ClockHandle::unix_seconds_at` for its
+    Unix time, also for a moment before the clock was set. `clock::utc_timestamp`
+    formats it as an ISO 8601 time for the "Last seen" entities. It only keeps what
+    `esphome` sets and has no task: a task would only wait for those calls.
   - `rf` — owns the radio's chip select and pins on the shared SPI bus and the
     radio's front end on the I/O expander,
     dispatches packets through the registry and publishes the `Measurements`.
+    It follows the `settings` for the home sensor and applies a change at once
+    (`Measurements::set_home_sensor`), and counts the packets it accepts and
+    rejects (`Reception`). How long a sensor's values stay current is a property of
+    its decoder (`Decoder::STALE_AFTER` in `rf-sensor`), not an application setting.
   - `wifi` — owns the radio controller. `Service` steps through an explicit state
     machine for connection attempts, retries, scan requests and submitted
     credentials; it owns the policy. `wifi::wlan` performs the connect, scan
     and link-loss operations, reporting its own errors and neutral scan results
     (`AccessPoints`) rather than Improv types. The service starts when it is
     given the stored credentials, publishes the link state and reports the
-    outcome of a submission. `wifi::network_task` runs the network stack.
+    outcome of a submission. While connected it also reads the signal strength every
+    10 seconds, which `WifiHandle::signal_dbm` returns. `wifi::network_task` runs the
+    network stack.
   - `improv` — owns Bluetooth and is the Improv BLE adapter: it asks `wifi`
     to scan and to connect, `settings` for the device names, and publishes the
     setup state and find-me requests. It is the only module that maps results
@@ -118,11 +157,23 @@ Current components:
     host name and the `mac` and `friendly_name` properties. It announces again
     when the device names or the IPv4 address change. Each connection has its
     own `Session`, which it feeds with the received bytes and a view of
-    `measurements` through `entities`. It sends the states again whenever a new
-    snapshot arrives and every 30 seconds, as values expire without an update,
-    and closes connections that are silent for 90 seconds. A key that a client
-    sets is stored through `settings`, only if it passes the provisioning
-    rules below.
+    `measurements` and the rest of the relay's state through `entities`. Its peers
+    are bundled as `esphome::Peers` (`rf`, `settings`, `clock`, `wifi`). It sends the states
+    again whenever a new snapshot arrives and every 30 seconds, as values expire
+    without an update, and closes connections that are silent for 90 seconds. It asks each
+    provisioned client for its time when the connection starts and every 15
+    minutes (`GetTimeRequest`), and sets `clock` from the answer; the
+    client's time zone is ignored. A command for one of the settings goes through
+    `entities::RelayEntities::interpret`; the listener passes the result to
+    `settings`, which stores it, and `rf` follows its home sensor from there.
+    The listener then asks the session to send all states again, so the client sees
+    the outcome, and ends the session after a change of the names so that the client
+    reads the device info again. It also forwards the log: a client that subscribed
+    receives the lines of the `platform::log` ring from the end of the log on, at the
+    severity it asked for. The device configuration wizard that it
+    offers (`esphome::wizard`) has three pages. A key that a
+    client sets is stored through `settings`, only if it passes the
+    provisioning rules below.
   - `hmi` — owns the OLED and reads the button on the I/O expander once per frame. Feeds
     the button and the other services' state to
     `Controller`, draws the OLED when the screen changes and carries out the returned
@@ -140,9 +191,21 @@ Current components:
 - "esphome-api-embedded" — a standalone sans-IO `no_std` crate: framing,
   Protocol Buffers messages, the Noise handshake and transport, and a `Session`
   that turns received bytes into the frames to send. It lists entities and
-  reports their states through an `Entities` trait, owns no I/O and no
+  reports their states through an `Entities` trait, which also gives each entity
+  a `Kind` (sensor, binary sensor, text sensor, select or text) and a `Category`
+  (primary, configuration or diagnostic); a client's select and text commands
+  are returned by `take_command`. The trait's `layout` is a hash of what a client
+  needs to list again, such as the options of a select: when it changes, the session
+  disconnects the client so that it lists the entities again. The crate owns no I/O and no
   allocation, and is tested on a host, including against `snow` and the real
-  `aioesphomeapi`.
+  `aioesphomeapi`. It speaks API version 1.19 and supports the device
+  capabilities, the device configuration wizard, the time request and the log
+  subscription. A
+  wizard is JSON in the `Identity`; the `Session` sends it as a zstd frame of
+  one raw block (`zstd`), so that it needs no compressor, and only if it
+  fits the transmit buffer (`MAX_WIZARD_LEN`). A log line is cut to
+  `MAX_LOG_LEN`. An unprovisioned session offers
+  no wizard and no log, and neither asks for nor accepts the time.
 - "main" — the composition root. It initializes the chip, creates the shared
   buses (initializing the I/O expander on the I2C bus) and the network stack, constructs the handles, gives each service its
   peripherals and the handles it uses, spawns the tasks and then starts the
@@ -259,7 +322,8 @@ RF-envelope and profile compatibility validation before association.
 - Use Embassy asynchronous tasks and synchronization.
 - Model long-lived functionality as actors: a service is an Embassy task that
   owns its state and its peripherals and is reached only through its handle and
-  typed messages. No exclusive peripheral sits behind a global lock; the only
+  typed messages; the `clock` only keeps state and has no task. No exclusive
+  peripheral sits behind a global lock; the only
   shared resources are the SPI and I2C buses (`embassy_embedded_hal::shared_bus`) and the
   network stack handle.
 - Keep `main` the composition root: initialize, construct handles, hand over

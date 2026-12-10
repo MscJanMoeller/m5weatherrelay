@@ -4,11 +4,11 @@
 use core::convert::Infallible;
 
 use super::record::{self, PartitionError, Setting};
-use crate::log;
 use crate::platform::{
     flash::{self, Flash, FlashError},
     security::{self, Entropy, KeyError, KeyId, KeySource, Recommendation, Security, StorageKey},
 };
+use crate::{log, log_warn};
 use embassy_embedded_hal::adapter::BlockingAsync;
 
 const KEY_CONTEXT: &[u8] = b"m5weatherrelay/settings/v1";
@@ -61,16 +61,16 @@ impl Storage {
                 );
             }
             Ok(Recommendation::ProvisioningCandidate(_)) | Err(KeyError::NoAvailableKeyBlock) => {
-                log!("Settings: no compatible eFuse HMAC key found");
+                log_warn!("Settings: no compatible eFuse HMAC key found");
             }
             Ok(other) => {
-                log!(
+                log_warn!(
                     "Settings: unrecognized eFuse key recommendation: {:?}",
                     other
                 );
             }
             Err(error) => {
-                log!(
+                log_warn!(
                     "Settings: eFuse key recommendation unavailable: {:?}",
                     error
                 );
@@ -84,7 +84,7 @@ impl Storage {
             match record::validate_partitions(|| table.iter(), flash.capacity() as u32) {
                 Ok(()) => true,
                 Err(error) => {
-                    log!(
+                    log_warn!(
                         "Settings: storage partitions are unavailable: {:?}",
                         Error::Partition(error)
                     );
@@ -95,7 +95,7 @@ impl Storage {
             match Self::open_key(&mut flash, keys).await {
                 Ok(key) => Some(key),
                 Err(error) => {
-                    log!("Settings: secure key is unavailable: {:?}", error);
+                    log_warn!("Settings: secure key is unavailable: {:?}", error);
                     None
                 }
             }
@@ -138,7 +138,7 @@ impl Storage {
         if let Some(security) = self.security.as_mut()
             && let Err(error) = security.initialize_entropy()
         {
-            log!("Settings: secure entropy unavailable: {:?}", error);
+            log_warn!("Settings: secure entropy unavailable: {:?}", error);
         }
     }
 

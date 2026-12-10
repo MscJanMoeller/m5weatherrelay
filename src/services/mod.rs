@@ -2,7 +2,9 @@
 //!
 //! A service owns its state and hardware, is driven by its own Embassy task and is reached
 //! only through its `Copy` handle. Pure logic stays target independent so it is host-tested.
+//! The `clock` has no task: it only keeps state that other services set and read.
 
+pub mod clock;
 pub mod esphome;
 pub mod hmi;
 pub mod improv;

@@ -1,7 +1,7 @@
 //! The typed messages of the settings service.
 
 #[cfg(target_arch = "riscv32")]
-use super::{ApiKey, DeviceNames, WifiCredentials};
+use super::{ApiKey, DeviceNames, HomeSensor, WifiCredentials};
 
 /// Availability of the encrypted settings storage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,6 +30,8 @@ pub(super) enum Request {
     SaveWifi(WifiCredentials),
     /// Persist and apply new names.
     SetDeviceNames(DeviceNames),
+    /// Persist and apply the choice of the home sensor.
+    SetHomeSensor(HomeSensor),
     /// Persist the key of the Home Assistant API, unless `expected` is no longer the current key.
     SetApiKey {
         expected: Option<ApiKey>,

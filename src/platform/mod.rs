@@ -7,6 +7,7 @@ pub mod flash;
 pub mod io_expander;
 #[cfg(target_arch = "riscv32")]
 pub mod log;
+pub mod logbuf;
 #[cfg(target_arch = "riscv32")]
 pub mod security;
 

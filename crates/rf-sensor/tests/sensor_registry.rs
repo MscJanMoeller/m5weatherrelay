@@ -66,6 +66,7 @@ impl Decoder for ThermoModel {
     const MODEL_ID: &'static str = "thermo";
     const PROFILES: &'static [&'static str] = &["example"];
     const CAPABILITIES: &'static [MeasurementKind] = &[MeasurementKind::Temperature];
+    const STALE_AFTER: Option<core::time::Duration> = None;
 
     fn decode(payload: &[u8]) -> Result<Reading, DecodeError> {
         match payload {
@@ -86,6 +87,7 @@ impl Decoder for BeaconModel {
     const MODEL_ID: &'static str = "beacon";
     const PROFILES: &'static [&'static str] = &["example"];
     const CAPABILITIES: &'static [MeasurementKind] = &[];
+    const STALE_AFTER: Option<core::time::Duration> = None;
 
     fn decode(payload: &[u8]) -> Result<Beacon, DecodeError> {
         match payload {

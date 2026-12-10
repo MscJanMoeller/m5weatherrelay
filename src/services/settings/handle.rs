@@ -3,12 +3,13 @@
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex as Raw, watch::Receiver};
 
 use super::{
-    ApiKey, DeviceNames, StorageStatus, UpdateError, WifiCredentials, messages::Request,
-    resources::Resources,
+    ApiKey, DeviceNames, HomeSensor, StorageStatus, UpdateError, WifiCredentials,
+    messages::Request, resources::Resources,
 };
 
 pub type StorageStatusReceiver = Receiver<'static, Raw, StorageStatus, 1>;
 pub type DeviceNamesReceiver = Receiver<'static, Raw, DeviceNames, 1>;
+pub type HomeSensorReceiver = Receiver<'static, Raw, HomeSensor, 1>;
 
 /// Reads the settings and requests changes to them. Changes are persisted before they are
 /// published, so what a reader sees has been stored.
@@ -45,6 +46,21 @@ impl SettingsHandle {
         self.0.api_key.try_get()
     }
 
+    /// The home sensor, once the settings are loaded; `None` while none has been chosen, which
+    /// leaves the factory default in force.
+    pub async fn home_sensor(&self) -> Option<HomeSensor> {
+        self.ready().await;
+        self.0.home_sensor.try_get()
+    }
+
+    /// The single subscriber to changes of the home sensor.
+    pub fn home_sensor_changes(&self) -> HomeSensorReceiver {
+        self.0
+            .home_sensor
+            .receiver()
+            .expect("the home sensor has one subscriber")
+    }
+
     /// The Wi-Fi credentials loaded at startup. Only the startup sequence takes them.
     pub async fn loaded_wifi(&self) -> Option<WifiCredentials> {
         self.0.loaded_wifi.wait().await
@@ -73,6 +89,11 @@ impl SettingsHandle {
 
     pub async fn set_device_names(&self, names: DeviceNames) -> Result<(), UpdateError> {
         self.call(Request::SetDeviceNames(names)).await
+    }
+
+    /// Persists the choice of the home sensor and publishes it to its subscriber.
+    pub async fn set_home_sensor(&self, home_sensor: HomeSensor) -> Result<(), UpdateError> {
+        self.call(Request::SetHomeSensor(home_sensor)).await
     }
 
     /// Replaces the API key if `expected` is still the current one; with no key provisioned,

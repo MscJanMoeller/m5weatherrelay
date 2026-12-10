@@ -6,6 +6,10 @@ pub mod frame;
 pub mod message;
 pub mod noise;
 pub mod session;
+mod zstd;
 
-pub use entity::{Entities, Entity, Kind, Reading, StateClass, Value};
-pub use session::{Identity, Session};
+pub use entity::{
+    Category, Command, Entities, Entity, Kind, Options, Reading, StateClass, Text, Value,
+};
+pub use message::LogLevel;
+pub use session::{Identity, MAX_LOG_LEN, MAX_WIZARD_LEN, Session};

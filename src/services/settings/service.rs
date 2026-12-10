@@ -3,14 +3,14 @@
 use embassy_time::{Duration, Timer};
 
 use super::{
-    ApiKey, DeviceNames, StorageStatus, UpdateError, WifiCredentials,
+    ApiKey, DeviceNames, HomeSensor, StorageStatus, UpdateError, WifiCredentials,
     messages::Request,
     resources::Resources,
     storage::{Error as StorageError, Storage},
     task::Hardware,
 };
 use crate::{
-    log,
+    log_error, log_warn,
     platform::{flash::Flash, security::KeySource},
 };
 
@@ -39,7 +39,7 @@ impl Service {
         {
             Ok(storage) => Some(storage),
             Err(error) => {
-                log!("Settings: flash storage initialization failed: {:?}", error);
+                log_error!("Settings: flash storage initialization failed: {:?}", error);
                 None
             }
         };
@@ -62,6 +62,7 @@ impl Service {
             let result = match request {
                 Request::SaveWifi(credentials) => self.save_wifi(&credentials).await,
                 Request::SetDeviceNames(names) => self.set_device_names(names).await,
+                Request::SetHomeSensor(sensor) => self.set_home_sensor(sensor).await,
                 Request::SetApiKey { expected, key } => self.set_api_key(expected, key).await,
                 Request::Reset => self.reset().await,
             };
@@ -83,6 +84,7 @@ impl Service {
             let loaded_names = storage.load::<DeviceNames>().await;
             let loaded_wifi = storage.load::<WifiCredentials>().await;
             let loaded_key = storage.load::<ApiKey>().await;
+            let loaded_home = storage.load::<HomeSensor>().await;
             resources
                 .storage_status
                 .sender()
@@ -100,6 +102,11 @@ impl Service {
                 Ok(Some(key)) => resources.api_key.sender().send(key),
                 Ok(None) => {}
                 Err(error) => self.fail("cannot load API key", &error),
+            }
+            match loaded_home {
+                Ok(Some(sensor)) => resources.home_sensor.sender().send(sensor),
+                Ok(None) => {}
+                Err(error) => self.fail("cannot load home sensor", &error),
             }
         } else {
             self.fail("cannot use encrypted storage", &StorageError::Unavailable);
@@ -124,7 +131,7 @@ impl Service {
             .storage_status
             .sender()
             .send(StorageStatus::Failed);
-        log!("Settings: {}: {:?}", message, error);
+        log_error!("Settings: {}: {:?}", message, error);
     }
 
     async fn save_wifi(&mut self, credentials: &WifiCredentials) -> Result<(), UpdateError> {
@@ -137,7 +144,7 @@ impl Service {
                 }
             },
             None => {
-                log!("Settings: connected, but credentials will be lost on reboot");
+                log_warn!("Settings: connected, but credentials will be lost on reboot");
                 Err(UpdateError::StorageFailed)
             }
         }
@@ -156,7 +163,26 @@ impl Service {
                 }
             },
             None => {
-                log!("Settings: encrypted storage is unavailable");
+                log_warn!("Settings: encrypted storage is unavailable");
+                Err(UpdateError::StorageFailed)
+            }
+        }
+    }
+
+    async fn set_home_sensor(&mut self, sensor: HomeSensor) -> Result<(), UpdateError> {
+        match self.writable() {
+            Some(storage) => match storage.save(&sensor).await {
+                Ok(()) => {
+                    self.resources.home_sensor.sender().send(sensor);
+                    Ok(())
+                }
+                Err(error) => {
+                    self.fail("failed to save home sensor", &error);
+                    Err(UpdateError::StorageFailed)
+                }
+            },
+            None => {
+                log_warn!("Settings: encrypted storage is unavailable");
                 Err(UpdateError::StorageFailed)
             }
         }
@@ -182,7 +208,7 @@ impl Service {
                 }
             },
             None => {
-                log!("Settings: encrypted storage is unavailable");
+                log_warn!("Settings: encrypted storage is unavailable");
                 Err(UpdateError::StorageFailed)
             }
         }
@@ -196,7 +222,7 @@ impl Service {
         };
         match result {
             Ok(()) => {
-                log!("Settings: secure storage reset; rebooting");
+                log_warn!("Settings: secure storage reset; rebooting");
                 Ok(())
             }
             Err(error) => {

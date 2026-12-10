@@ -21,7 +21,8 @@ mod service;
 #[cfg(target_arch = "riscv32")]
 mod task;
 
-pub use measurements::{Device, Freshness, Measurements};
+pub use measurements::{Device, Freshness, Measurements, Reception};
+pub use sensors::{resolve_sensor, sensor_identity};
 
 #[cfg(target_arch = "riscv32")]
 pub use {
