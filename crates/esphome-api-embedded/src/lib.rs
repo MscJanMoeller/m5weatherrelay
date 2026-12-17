@@ -1,6 +1,7 @@
 //! Allocation-free, sans-IO server side of the ESPHome Native API.
 #![cfg_attr(not(test), no_std)]
 
+mod base64;
 pub mod entity;
 pub mod frame;
 pub mod message;

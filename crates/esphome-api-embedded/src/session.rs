@@ -13,6 +13,7 @@ use femtopb::{EnumValue, Message, Repeated};
 use heapless::{String, Vec};
 use zeroize::Zeroize;
 
+use crate::base64;
 use crate::entity::{Category, Command, Entities, Kind, MAX_OPTIONS, Text, Value};
 use crate::frame::{self, NOISE, NOISE_HEADER_LEN, PLAINTEXT, PLAINTEXT_HEADER_MAX_LEN, Parsed};
 use crate::message::{self, DisconnectReason, EntityCategory, LogLevel};
@@ -504,10 +505,10 @@ impl<'a> Session<'a> {
             });
         }
         let request = message::NoiseEncryptionSetKeyRequest::decode(data).ok()?;
-        // ESPHome refuses the all-zero key too: it is the one anybody may use to connect.
-        let key = <[u8; KEY_LEN]>::try_from(request.key)
-            .ok()
-            .filter(|key| key.iter().any(|&byte| byte != 0));
+        // Clients send the key as base64 text, as ESPHome decodes it. ESPHome refuses the
+        // all-zero key too: it is the one anybody may use to connect.
+        let key =
+            base64::decode::<KEY_LEN>(request.key).filter(|key| key.iter().any(|&byte| byte != 0));
         Some(Incoming::SetKey(key))
     }
 
@@ -963,6 +964,16 @@ mod tests {
     const WIZARD: &str = r#"{"version":1,"pages":[{"title":"Relay","description":"Hello"}]}"#;
     const KEY: [u8; 32] = [7; 32];
 
+    /// A set-key request as clients send it: the key is base64 text.
+    fn key_request(key: &[u8]) -> std::vec::Vec<u8> {
+        let text = base64::encode(key);
+        [
+            &[0x0a, u8::try_from(text.len()).unwrap()][..],
+            text.as_bytes(),
+        ]
+        .concat()
+    }
+
     struct Fake {
         entities: std::vec::Vec<(Entity, Value)>,
         layout: u32,
@@ -1214,8 +1225,7 @@ mod tests {
         let info = message::DeviceInfoResponse::decode(&body).unwrap();
         assert!(info.api_encryption_provisionable);
 
-        let mut request = vec![0x0a, 32];
-        request.extend(KEY);
+        let request = key_request(&KEY);
         feed(
             &mut session,
             &client.frame(message::NOISE_ENCRYPTION_SET_KEY_REQUEST, &request),
@@ -1321,8 +1331,7 @@ mod tests {
         let mut client = Client::new(&[0; 32]);
         connected(&mut client, &mut session);
         let entities = entities();
-        let mut request = vec![0x0a, 32];
-        request.extend(KEY);
+        let request = key_request(&KEY);
         feed(
             &mut session,
             &[
@@ -1350,7 +1359,14 @@ mod tests {
     #[test]
     fn invalid_keys_are_refused_without_asking_the_caller() {
         let entities = entities();
-        for request in [vec![0x0a, 2, 1, 2], [&[0x0a, 32][..], &[0; 32]].concat()] {
+        for request in [
+            vec![0x0a, 2, 1, 2],
+            key_request(&[0; 32]),
+            key_request(&[7; 31]),
+            key_request(&[7; 33]),
+            // A key of the right length that is not base64 text.
+            [&[0x0a, 32][..], &KEY].concat(),
+        ] {
             let mut session = Session::unprovisioned(&IDENTITY, [9; 32]);
             let mut client = Client::new(&[0; 32]);
             connected(&mut client, &mut session);
@@ -1370,8 +1386,7 @@ mod tests {
     #[test]
     fn keys_are_never_accepted_over_plaintext() {
         let mut session = Session::unprovisioned(&IDENTITY, [9; 32]);
-        let mut request = vec![0x0a, 32];
-        request.extend(KEY);
+        let request = key_request(&KEY);
         feed(
             &mut session,
             &plain_frame(message::NOISE_ENCRYPTION_SET_KEY_REQUEST, &request),
@@ -2056,8 +2071,7 @@ mod tests {
         let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
         let mut client = Client::new(&KEY);
         connected(&mut client, &mut session);
-        let mut request = vec![0x0a, 32];
-        request.extend([3; 32]);
+        let request = key_request(&[3; 32]);
         feed(
             &mut session,
             &client.frame(message::NOISE_ENCRYPTION_SET_KEY_REQUEST, &request),

@@ -224,7 +224,8 @@ provisioning with these differences:
   plaintext, Home Assistant would ask the user for a key that does not exist
   yet. A key is accepted only
   over Noise with the all-zeros key, which hides it from passive sniffing, not
-  from an active attacker. An all-zeros key is refused.
+  from an active attacker. The key is the base64 text of 32 bytes, as ESPHome
+  clients send it; any other form is refused, as is an all-zeros key.
 - Provisioning needs a physical gesture. Holding the button opens a 60 second
   window, which the HMI opens for the Wi-Fi setup (`improv`) and the API
   (`esphome`) alike. With the
