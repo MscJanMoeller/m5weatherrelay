@@ -56,8 +56,9 @@ pub(super) async fn listen(service: Context, buffers: &mut Buffers) {
             Timer::after(RETRY_DELAY).await;
             continue;
         }
-        if let Err(error) = serve(&mut socket, service).await {
-            log_warn!("API: connection failed: {:?}", error);
+        match serve(&mut socket, service).await {
+            Ok(()) => log!("API: the connection ended"),
+            Err(error) => log_warn!("API: connection failed: {:?}", error),
         }
         socket.close();
         // Lets the last frame and the closing handshake out before the socket goes away.
@@ -79,6 +80,15 @@ async fn serve(socket: &mut TcpSocket<'_>, service: Context) -> Result<(), Error
     let mut ephemeral = [0; KEY_LEN];
     service.rng.read(&mut ephemeral);
     let key = service.settings.api_key().await;
+    let state = if key.is_some() {
+        "key set"
+    } else {
+        "no key yet"
+    };
+    match socket.remote_endpoint() {
+        Some(peer) => log!("API: {} connected ({})", peer, state),
+        None => log!("API: a client connected ({})", state),
+    }
     let mut session = match &key {
         Some(key) => Session::encrypted(&identity, *key.as_bytes(), ephemeral),
         None => Session::unprovisioned(&identity, ephemeral),
@@ -285,6 +295,7 @@ async fn store_key(
     key: [u8; KEY_LEN],
 ) {
     if !provisioning_allowed(started_with, service.resources) {
+        log_warn!("API: a key was refused, as the provisioning window is closed");
         session.key_stored(false);
         return;
     }
@@ -292,6 +303,10 @@ async fn store_key(
         .settings
         .set_api_key(started_with.cloned(), ApiKey::new(key))
         .await;
+    match &stored {
+        Ok(()) => log!("API: a new key was stored"),
+        Err(error) => log_warn!("API: a new key was not stored: {:?}", error),
+    }
     session.key_stored(stored.is_ok());
 }
 
