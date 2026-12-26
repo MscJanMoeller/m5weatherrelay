@@ -9,6 +9,18 @@ key-block types and selection, `efuse` inspects registers and key blocks, and
 
 ## Using the crate
 
+```rust
+use esp32_efuse_keys::{Error, HmacKey, KeyId};
+
+/// `HMAC` is the `esp-hal` peripheral.
+fn derive(hmac: esp_hal::peripherals::HMAC<'_>) -> Result<[u8; 32], Error> {
+    let mut key = HmacKey::new(hmac, KeyId::try_from(5)?)?;
+    let mut output = [0; 32];
+    key.derive_key(b"my-app/storage/v1", &mut output)?;
+    Ok(output)
+}
+```
+
 - `key_ids()` enumerates the supported HMAC key IDs, and `inspect()` returns
   `KeyBlockInfo` with the key ID and `KeyBlockAvailability`, accessible through
   `availability()`. Availability assesses HMAC use or future provisioning.
@@ -189,8 +201,7 @@ eFuses.
 For a different key, `EFUSE_HMAC_TEST_HASHES` overrides the default reference at
 build time. It contains eight concatenated lowercase hex SHA-256 fingerprints
 of HMAC-SHA256 results for repeated `T` messages in the length order above. An
-invalid override fails rather than falling back. The main firmware's
-`efuse-hmac-test` feature still requires this override.
+invalid override fails rather than falling back.
 
 ### Watchdog recovery example
 
@@ -242,3 +253,11 @@ empty RS-coded block is not proof that it was never programmed.
 
 References: [ESP32-C6 eFuses](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-reference/system/efuse.html)
 and [HMAC](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-reference/peripherals/hmac.html).
+
+## Test
+
+```sh
+cargo test -p esp32-efuse-keys --target <host-triple>
+```
+
+License: [MIT](../../LICENSE)

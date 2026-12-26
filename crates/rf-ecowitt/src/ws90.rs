@@ -1,6 +1,6 @@
 //! WS90 core and v1.6.2 application-record decoding.
 //!
-//! See `doc/design.md` for packet provenance and validation constraints.
+//! See the crate's README for the packet layout and provenance.
 
 use rf_sensor::{
     SensorModelKey,
