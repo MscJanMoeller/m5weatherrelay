@@ -1,7 +1,8 @@
-//! Owns the SX1262 radio: receives the sensors' packets and publishes the measurements.
+//! Owns the SX1262 radio: receives the sensors' packets and publishes the measurements. A radio
+//! that fails or falls silent is restarted, see `health`.
 
 use embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice;
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as Raw;
 use embassy_time::{Delay, Duration, Instant, Ticker, Timer};
 use esp_hal::{
@@ -17,12 +18,16 @@ use rf_sensor::{DispatchError, RfProfile, model::Sample};
 
 use super::{
     RADIO_BOARD,
+    health::{RadioHealth, SILENCE_TIMEOUT_MS},
     measurements::{Measurements, UpdateOutcome},
     resources::Resources,
     sensors::{self, PROFILE_ID, SensorData},
     task::{Config, Hardware},
 };
-use crate::platform::io_expander::{RadioFrontEnd, switch_radio_front_end};
+use crate::platform::{
+    I2cDevice,
+    io_expander::{self, RadioFrontEnd, switch_radio_front_end},
+};
 use crate::services::settings::{HomeSensor, HomeSensorReceiver, SettingsHandle};
 use crate::{log, log_warn};
 
@@ -33,16 +38,24 @@ type Radio = Sx1262<
     Delay,
 >;
 
+/// Logs a failed radio step; the caller then has the radio restarted.
+fn report<E: core::fmt::Debug>(step: &'static str) -> impl FnOnce(E) {
+    move |error| log_warn!("SX1262: {} failed: {:?}", step, error)
+}
+
 pub(super) struct Service {
     radio: Radio,
+    io_expander: I2cDevice,
     profile: RfProfile<SensorData>,
+    health: RadioHealth,
     measurements: Measurements,
     home_sensor_changes: HomeSensorReceiver,
     resources: &'static Resources,
 }
 
 impl Service {
-    /// Resets and configures the radio, then opens its antenna path.
+    /// Publishes the first, empty snapshot and starts the radio. A radio that does not start
+    /// is tried again by [`Self::run`].
     pub async fn new(
         hardware: Hardware,
         config: Config,
@@ -58,42 +71,59 @@ impl Service {
         // Readers wait for the first snapshot, so it is there before the radio is set up.
         resources.measurements.sender().send(measurements.clone());
 
-        let mut io_expander = hardware.io_expander;
-        switch_radio_front_end(&mut io_expander, RadioFrontEnd::Reset)
-            .expect("Radio reset assertion failed");
-        Timer::after(Duration::from_millis(100)).await;
-        switch_radio_front_end(&mut io_expander, RadioFrontEnd::Standby)
-            .expect("Radio reset release failed");
-        Timer::after(Duration::from_millis(10)).await;
-
         let registry = sensors::registry().expect("RF registry initialization failed");
         let profile = registry
             .select_profile(PROFILE_ID)
             .expect("RF profile selection failed");
         let spi = SpiDevice::new(hardware.bus, hardware.chip_select);
-        let mut radio =
-            Sx1262::new(spi, hardware.busy, hardware.irq, Delay).with_board(RADIO_BOARD);
-        radio
-            .init_fsk(profile.fsk())
-            .await
-            .expect("SX1262 initialization failed");
-        switch_radio_front_end(&mut io_expander, RadioFrontEnd::Receive)
-            .expect("Radio front-end enable failed");
-        radio
-            .start_receive()
-            .await
-            .expect("SX1262 start receive failed");
-        log!(
-            "SX1262: listening for FSK packets at {} Hz",
-            profile.fsk().frequency_hz
-        );
-        Self {
+        let radio = Sx1262::new(spi, hardware.busy, hardware.irq, Delay).with_board(RADIO_BOARD);
+        let mut service = Self {
             radio,
+            io_expander: hardware.io_expander,
             profile,
+            health: RadioHealth::default(),
             measurements,
             home_sensor_changes: settings.home_sensor_changes(),
             resources,
+        };
+        service.restart_radio().await;
+        service
+    }
+
+    async fn restart_radio(&mut self) {
+        let started = self.start_radio().await;
+        let now_ms = Instant::now().as_millis();
+        match started {
+            Ok(()) => self.health.works(now_ms),
+            Err(()) => self.health.failed(now_ms),
         }
+    }
+
+    /// Resets and configures the radio, then opens its antenna path.
+    async fn start_radio(&mut self) -> Result<(), ()> {
+        // The expander may have lost its configuration, which closes the antenna path.
+        io_expander::init(&mut self.io_expander).map_err(report("I/O expander setup"))?;
+        switch_radio_front_end(&mut self.io_expander, RadioFrontEnd::Reset)
+            .map_err(report("reset assertion"))?;
+        Timer::after(Duration::from_millis(100)).await;
+        switch_radio_front_end(&mut self.io_expander, RadioFrontEnd::Standby)
+            .map_err(report("reset release"))?;
+        Timer::after(Duration::from_millis(10)).await;
+        self.radio
+            .init_fsk(self.profile.fsk())
+            .await
+            .map_err(report("initialization"))?;
+        switch_radio_front_end(&mut self.io_expander, RadioFrontEnd::Receive)
+            .map_err(report("front-end enable"))?;
+        self.radio
+            .start_receive()
+            .await
+            .map_err(report("start of reception"))?;
+        log!(
+            "SX1262: listening for FSK packets at {} Hz",
+            self.profile.fsk().frequency_hz
+        );
+        Ok(())
     }
 
     fn publish(&self) {
@@ -110,80 +140,123 @@ impl Service {
         let mut heartbeat = Ticker::every(Duration::from_secs(10));
         loop {
             // DIO1 stays high until the IRQ flags are cleared, so no pin change is missed.
+            let listening = self.health.is_listening();
+            let restart_at = Instant::from_millis(self.health.restart_at_ms());
+            let radio = &mut self.radio;
+            // Only waits are raced, so no SPI transfer is ever cancelled.
+            let irq_or_restart = async {
+                if listening {
+                    select(radio.wait_for_irq_pin(), Timer::at(restart_at)).await
+                } else {
+                    Timer::at(restart_at).await;
+                    Either::Second(())
+                }
+            };
             let event = select3(
-                self.radio.wait_for_irq_pin(),
+                irq_or_restart,
                 heartbeat.next(),
                 self.home_sensor_changes.changed(),
             )
             .await;
             match event {
-                Either3::First(result) => result.expect("SX1262 IRQ pin wait failed"),
+                Either3::First(Either::First(irq)) => {
+                    let received = match irq.map_err(report("IRQ pin wait")) {
+                        Ok(()) => self.receive(&mut buffer, &mut packets).await,
+                        Err(()) => Err(()),
+                    };
+                    match received {
+                        Ok(true) => self.health.works(Instant::now().as_millis()),
+                        Ok(false) => {}
+                        Err(()) => {
+                            self.reject_packet();
+                            self.health.failed(Instant::now().as_millis());
+                        }
+                    }
+                }
+                Either3::First(Either::Second(())) => {
+                    if listening {
+                        log_warn!(
+                            "SX1262: no sensor heard for {} s, restarting the radio",
+                            SILENCE_TIMEOUT_MS / 1000
+                        );
+                    }
+                    self.restart_radio().await;
+                }
                 Either3::Third(HomeSensor(chosen)) => {
                     let chosen = chosen.as_ref().and_then(sensors::resolve_sensor);
                     self.measurements.set_home_sensor(chosen);
                     self.publish();
-                    continue;
                 }
                 Either3::Second(()) => {
                     if cfg!(feature = "verbose-rf-logs") {
                         log!(
-                            "SX1262: listening; {} packets, DIO1 {}",
+                            "SX1262: listening {}; {} packets, DIO1 {:?}",
+                            listening,
                             packets,
-                            self.radio
-                                .irq_pin_is_high()
-                                .expect("SX1262 IRQ pin read failed")
+                            self.radio.irq_pin_is_high()
                         );
                     }
-                    continue;
                 }
             }
-            let flags = self
-                .radio
-                .read_irq_flags()
+        }
+    }
+
+    /// Handles the raised IRQ. Returns whether a sensor was heard, or an error if the radio
+    /// has to be restarted.
+    async fn receive(&mut self, buffer: &mut [u8], packets: &mut u32) -> Result<bool, ()> {
+        let flags = self
+            .radio
+            .read_irq_flags()
+            .await
+            .map_err(report("IRQ read"))?;
+        if flags & IRQ_ERRORS != 0 {
+            log_warn!("SX1262: receive error IRQ 0x{:04x}", flags);
+            self.radio
+                .clear_irq_flags(flags)
                 .await
-                .expect("SX1262 IRQ read failed");
-            if flags & IRQ_ERRORS != 0 {
-                log_warn!("SX1262: receive error IRQ 0x{:04x}", flags);
-                self.radio
-                    .clear_irq_flags(flags)
-                    .await
-                    .expect("SX1262 IRQ clear failed");
-                self.reject_packet();
-            } else if flags & IRQ_RX_DONE != 0 {
-                match self.radio.read_packet(&mut buffer).await {
-                    Ok(packet) => {
-                        packets = packets.wrapping_add(1);
-                        if cfg!(feature = "verbose-rf-logs") {
-                            let rssi = -packet.rssi_half_dbm;
-                            let bytes = &buffer[..packet.len];
-                            log!(
-                                "SX1262: packet {} RSSI -{}.{} dBm IRQ 0x{:04x}: {}",
-                                packets,
-                                rssi / 2,
-                                (rssi % 2) * 5,
-                                flags,
-                                core::fmt::from_fn(|f| {
-                                    bytes.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
-                                })
-                            );
-                        }
-                        self.process_packet(&buffer[..packet.len]);
-                    }
-                    Err(RadioError::InvalidPacketLength(length)) => {
-                        log_warn!("SX1262: unexpected packet length {}", length);
-                        self.reject_packet();
-                    }
-                    Err(RadioError::PacketOverrun) => {
-                        log_warn!("SX1262: packet dropped, next packet overwrote it");
-                        self.reject_packet();
-                    }
-                    Err(error) => panic!("SX1262 packet read failed: {:?}", error),
+                .map_err(report("IRQ clear"))?;
+            self.reject_packet();
+            return Ok(false);
+        }
+        if flags & IRQ_RX_DONE == 0 {
+            log_warn!(
+                "SX1262: IRQ pin asserted without receive IRQ: 0x{:04x}",
+                flags
+            );
+            return Err(());
+        }
+        match self.radio.read_packet(buffer).await {
+            Ok(packet) => {
+                *packets = packets.wrapping_add(1);
+                if cfg!(feature = "verbose-rf-logs") {
+                    let rssi = -packet.rssi_half_dbm;
+                    let bytes = &buffer[..packet.len];
+                    log!(
+                        "SX1262: packet {} RSSI -{}.{} dBm IRQ 0x{:04x}: {}",
+                        packets,
+                        rssi / 2,
+                        (rssi % 2) * 5,
+                        flags,
+                        core::fmt::from_fn(|f| {
+                            bytes.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+                        })
+                    );
                 }
-            } else {
-                panic!(
-                    "SX1262: IRQ pin asserted without receive IRQ: 0x{:04x}",
-                    flags
-                );
+                Ok(self.process_packet(&buffer[..packet.len]))
+            }
+            Err(RadioError::InvalidPacketLength(length)) => {
+                log_warn!("SX1262: unexpected packet length {}", length);
+                self.reject_packet();
+                Ok(false)
+            }
+            Err(RadioError::PacketOverrun) => {
+                log_warn!("SX1262: packet dropped, next packet overwrote it");
+                self.reject_packet();
+                Ok(false)
+            }
+            Err(error) => {
+                report("packet read")(error);
+                Err(())
             }
         }
     }
@@ -195,7 +268,8 @@ impl Service {
     }
 
     /// Decodes a packet and, if it is valid, adds it to the measurements and publishes them.
-    fn process_packet(&mut self, packet: &[u8]) {
+    /// Returns whether it was a sensor's packet.
+    fn process_packet(&mut self, packet: &[u8]) -> bool {
         let decoded = self.profile.decode(packet, |invalid| {
             log!(
                 "{} {}: invalid packet: {:?}",
@@ -219,7 +293,7 @@ impl Service {
                     log!("{}: rejected packet: {:?}", self.profile.id(), error);
                 }
                 self.reject_packet();
-                return;
+                return false;
             }
         };
         if cfg!(feature = "verbose-rf-logs") {
@@ -260,5 +334,6 @@ impl Service {
         }
         // Accepted or not, the reception counters changed.
         self.publish();
+        true
     }
 }

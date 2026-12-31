@@ -1,4 +1,6 @@
 {
+    // Matches .gitattributes: a CRLF file would change the firmware that a tag rebuilds.
+    "files.eol": "\n",
     "rust-analyzer.cargo.features": ["esp32-efuse-keys/esp32c6"],
     "rust-analyzer.cfg.setTest": false,
     "rust-analyzer.check.allTargets": false

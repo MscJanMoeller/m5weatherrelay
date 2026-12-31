@@ -4,8 +4,13 @@ Async, receive-only `no_std` SX1262 receiver for fixed-length FSK packets, built
 on `embedded-hal-async`. The radio settings are the chip-neutral `FskSettings`
 of [rf-sensor](../rf-sensor/README.md).
 
-It depends on a fork of the `sx1262` driver by path, which must be checked out
-next to the repository root; see [setup](../../README.md#1-tools).
+It uses a fork of the `sx1262` driver, pinned as a git dependency. To work on the
+driver, override it in the workspace's `Cargo.toml`:
+
+```toml
+[patch."https://github.com/MscJanMoeller/SX1262.git"]
+sx1262 = { path = "../sx1262" }
+```
 
 ## Usage
 

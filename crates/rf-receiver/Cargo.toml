@@ -12,4 +12,4 @@ embedded-hal = "1"
 embedded-hal-async = "1"
 embassy-futures = "0.1"
 regiface = "0.2.5"
-sx1262 = { path = "../../../sx1262" }
+sx1262 = { git = "https://github.com/MscJanMoeller/SX1262.git", rev = "448f6afc49f05af09b10c5aa48bccb8ab3bce5ba" }

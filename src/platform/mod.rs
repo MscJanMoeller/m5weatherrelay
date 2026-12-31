@@ -1,6 +1,8 @@
 //! Chip- and board-level building blocks shared by services: flash access, the eFuse HMAC
-//! key, the shared buses, the I/O expander on the I2C bus and the console log.
+//! key, the shared buses, the I/O expander on the I2C bus, the console log, the watchdog and
+//! the record of crashes.
 
+pub mod crash;
 #[cfg(all(target_arch = "riscv32", feature = "efuse-diagnostics"))]
 pub mod diagnostics;
 pub mod flash;
@@ -10,6 +12,8 @@ pub mod log;
 pub mod logbuf;
 #[cfg(target_arch = "riscv32")]
 pub mod security;
+#[cfg(target_arch = "riscv32")]
+pub mod watchdog;
 
 /// The SPI bus that several services share, each through its own chip select and
 /// `embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice`.

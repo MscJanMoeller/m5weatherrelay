@@ -2,7 +2,7 @@
 name = "m5weatherrelay"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.101"
 license = "MIT"
 publish = false
 
@@ -49,7 +49,7 @@ edge-mdns = { version = "0.9", default-features = false, features = ["io"] }
 edge-nal = { version = "0.7", default-features = false }
 edge-nal-embassy = { version = "0.9", default-features = false, features = ["proto-ipv4", "medium-ethernet", "udp", "multicast"] }
 esp-alloc = { version = "0.11", features = ["esp32c6"] }
-esp-backtrace = { version = "0.20", features = ["esp32c6", "panic-handler", "println"] }
+esp-backtrace = { version = "0.20", features = ["esp32c6", "println"] }
 esp-bootloader-esp-idf = { version = "0.6", features = ["esp32c6"] }
 esp-hal = { version = "~1.2.0", features = ["esp32c6", "unstable"] }
 esp-radio = { version = "=1.0.0-beta.1", features = ["esp32c6", "wifi", "ble", "coex", "unstable"] }
@@ -70,6 +70,8 @@ bench = false
 [profile.release]
 opt-level = "s"
 debug = 2
+# Removes the paths of this PC, so that any PC builds the same ELF file.
+trim-paths = "all"
 
 [profile.dev.package.esp-hal]
 opt-level = 3

@@ -155,11 +155,9 @@ Use a dedicated test device; never use a test key to protect production data
 or real Wi-Fi credentials. The default fingerprints match
 [`c6-slot5-test.key`](examples/c6-slot5-test.key).
 
-Install Rust 1.95 or newer and `espflash`, then add the C6 target if needed:
-
-```powershell
-rustup target add riscv32imac-unknown-none-elf
-```
+Install [rustup](https://rustup.rs) and `espflash`. The workspace's
+[rust-toolchain.toml](../../rust-toolchain.toml) provides the Rust version and the
+C6 target.
 
 From the workspace root, build for a device provisioned with the test key:
 

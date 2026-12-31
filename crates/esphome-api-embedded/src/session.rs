@@ -81,6 +81,7 @@ enum Job {
     Capabilities,
     Wizard,
     TimeRequest,
+    PingRequest,
     Pong,
     List { next: usize, end: usize },
     States { next: usize, end: usize },
@@ -128,6 +129,7 @@ pub struct Session<'a> {
     subscribed: bool,
     refresh: bool,
     time_requested: bool,
+    ping_requested: bool,
     /// The client's clock reading, until [`Session::take_time`] takes it.
     time: Option<u32>,
     /// The client's wish, until [`Session::take_command`] takes it.
@@ -189,6 +191,7 @@ impl<'a> Session<'a> {
             subscribed: false,
             refresh: false,
             time_requested: false,
+            ping_requested: false,
             time: None,
             command: None,
             log_level: LogLevel::None,
@@ -228,6 +231,13 @@ impl<'a> Session<'a> {
     /// client.
     pub fn request_time(&mut self) {
         self.time_requested = true;
+    }
+
+    /// Asks the client for a sign of life once its hello is answered. Clients only ping a silent
+    /// device, so one that keeps sending states has to ping a quiet client itself. The answer
+    /// needs no handling, as any received bytes show that the client is there.
+    pub fn request_ping(&mut self) {
+        self.ping_requested = true;
     }
 
     /// The latest clock reading a client sent, in seconds since the Unix epoch.
@@ -334,6 +344,11 @@ impl<'a> Session<'a> {
             if self.time_requested && self.greeted && !self.provisionable {
                 self.time_requested = false;
                 self.job = Job::TimeRequest;
+                continue;
+            }
+            if self.ping_requested && self.greeted {
+                self.ping_requested = false;
+                self.job = Job::PingRequest;
                 continue;
             }
             return None;
@@ -609,6 +624,7 @@ impl<'a> Session<'a> {
             }
             Job::Wizard => self.write_wizard(),
             Job::TimeRequest => self.send_empty(message::GET_TIME_REQUEST),
+            Job::PingRequest => self.send_empty(message::PING_REQUEST),
             Job::Pong => self.send_empty(message::PING_RESPONSE),
             Job::List { next, end } => self.write_listing(entities, next, end),
             Job::States { next, end } => self.write_state(entities, next, end),
@@ -1812,6 +1828,26 @@ mod tests {
         );
         assert!(drain(&mut session, &entities).is_empty());
         assert_eq!(session.take_time(), None);
+    }
+
+    #[test]
+    fn a_ping_is_sent_after_the_hello_and_its_answer_is_accepted() {
+        let entities = entities();
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+
+        session.request_ping();
+        assert!(drain(&mut session, &entities).is_empty());
+
+        feed(&mut session, &client.frame(message::HELLO_REQUEST, &[]));
+        let messages = client.messages(&drain(&mut session, &entities));
+        let ids: std::vec::Vec<u16> = messages.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, [message::HELLO_RESPONSE, message::PING_REQUEST]);
+
+        feed(&mut session, &client.frame(message::PING_RESPONSE, &[]));
+        assert!(drain(&mut session, &entities).is_empty());
+        assert!(!session.is_closed());
     }
 
     fn command_body(key: u32, state: &str) -> std::vec::Vec<u8> {

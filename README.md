@@ -21,19 +21,14 @@ and Home Assistant with Bluetooth (or another
 
 ### 1. Tools
 
-Rust 1.95 or newer, then:
+Install [rustup](https://rustup.rs) and `espflash`:
 
 ```sh
-rustup target add riscv32imac-unknown-none-elf
 cargo install espflash --locked
 ```
 
-The SX1262 driver is a fork that must be checked out next to this repository
-(tested with commit `448f6af`). From the repository root:
-
-```sh
-git clone -b feature-sx1262-driver-improvements https://github.com/MscJanMoeller/SX1262.git ../sx1262
-```
+The Rust version and target in [rust-toolchain.toml](rust-toolchain.toml) are
+installed on the first build.
 
 ### 2. eFuse key (once per device, irreversible)
 
@@ -71,7 +66,6 @@ The **ESPHome** integration discovers the relay (or add
 `m5weatherrelay.local`, port 6053). **Hold the button for 3 seconds, then add the
 device within 60 seconds.** Home Assistant generates the encryption key and the
 relay stores it.
-
 ## Use
 
 ### Button
@@ -121,6 +115,7 @@ The relay itself provides:
 | Device name, Hostname | Changing them reconnects Home Assistant |
 | Uptime, Wi-Fi signal, IP address | Diagnostics |
 | Packets received, Packets rejected | Reception diagnostics |
+| Last restart | Why the relay restarted, see [crash reports](#crash-reports) |
 
 - Until you choose a home sensor, the ID in [main.rs](src/main.rs) is used.
 - A sensor's ID can change when it is re-paired; it then appears as new entities.
@@ -128,6 +123,46 @@ The relay itself provides:
 - To see the relay's log, enable *Subscribe to logs from the device* in the
   ESPHome integration options and set the logger
   `homeassistant.components.esphome` to `info`.
+
+## Releases
+
+Tag what you leave running, so that it can be rebuilt. Set `version` in
+[Cargo.toml](Cargo.toml), commit, then tag with that version:
+
+```sh
+git tag -a v0.1.0 -m v0.1.0
+cargo run --release --locked
+```
+
+The version shows in Home Assistant's device information and in
+[crash reports](#crash-reports). Any Windows PC rebuilds a tag to the identical ELF
+file: the toolchain, the crates and the radio driver are pinned, and neither paths,
+build times nor line endings of the PC change it. Another operating system gives a
+different file.
+
+## Crash reports
+
+**Last restart** shows `power on`, `brownout`, `watchdog` (the firmware hung),
+`software restart`, `reset over USB` or where the firmware crashed, such as
+`panic src/services/rf/service.rs:123`. A trailing `(#2)` marks the second crash
+since power-on.
+
+The message and backtrace of the last crash appear as `Last crash` lines in the
+relay's log in Home Assistant (see above). **Unplugging the relay erases them.**
+
+The file and line are usually enough. For the function names of the backtrace,
+copy the `Last crash` lines into `crash.txt`, check out the tag of the version they
+name, rebuild it and decode (Python 3.10 or newer):
+
+```sh
+cargo install addr2line --features bin
+git checkout v0.1.0
+cargo build --release --locked
+python scripts/decode_crash.py crash.txt
+```
+
+Build with the `--features` of the flashed firmware. The script refuses an ELF file
+that differs from the crashed one.
 
 ## Build options
 
@@ -151,13 +186,13 @@ espflash monitor --port COM3 --non-interactive --no-reset
 | Symptom | Cause and action |
 | --- | --- |
 | `CFG ERROR` | eFuse key missing or stored data unreadable; see the `Settings:` log lines. If the key is fine, erase all settings. |
-| `!` and `--` | No packet for 60 s. Check the sensor's power, distance and band. |
+| `!` and `--` | No packet for 60 s. Check the sensor's power, distance and band. After 5 minutes of silence the relay restarts its radio. |
 | `?` on home | The home sensor was not received. Choose it in Home Assistant. |
 | `SET HOME` | The home sensor is set to *None*. |
 | Home Assistant cannot find the relay | mDNS needs the same network; otherwise add it by IP address. |
 | Home Assistant is disconnected during setup | The 60 s window is closed. Hold 3 s and retry. |
 | Not visible over BLE | A connected relay advertises only after a 3 s hold. See the `BLE:` log lines. |
-| Frozen display, offline | The firmware crashed; power-cycle it and keep the serial log. |
+| Uptime starts from zero unexpectedly | The relay restarted. See **Last restart** and [crash reports](#crash-reports). |
 
 ## Security
 

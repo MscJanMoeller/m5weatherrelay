@@ -60,6 +60,7 @@ command is taken or a key update is answered.
 | `request_states` | Send the states again after values changed. Disconnects the client if the entity count or `Entities::layout` changed, so that it lists them again. |
 | `take_command` | A client set a select or text: apply it, then `request_states`. |
 | `request_time`, `take_time` | Ask the client for the Unix time. |
+| `request_ping` | Ping a quiet client. Clients only ping a silent device, so a device that keeps sending states must ask itself. |
 | `log_level`, `log_frame` | Forward log lines to a subscribed client. |
 | `take_key_update`, `key_stored` | Store a key the client sets. |
 | `close_provisioning` | End the provisioning of a device without a key. |

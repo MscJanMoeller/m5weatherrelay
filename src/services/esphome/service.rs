@@ -13,6 +13,7 @@ use super::{
     resources::Resources,
     task::{Hardware, Peers},
 };
+use crate::platform::crash::Report;
 use crate::services::{
     clock::ClockHandle, rf::RfHandle, settings::SettingsHandle, wifi::WifiHandle,
 };
@@ -27,11 +28,17 @@ pub(super) struct Context {
     pub(super) settings: SettingsHandle,
     pub(super) clock: ClockHandle,
     pub(super) wifi: WifiHandle,
+    pub(super) report: &'static Report,
     pub(super) resources: &'static Resources,
 }
 
 impl Context {
-    pub(super) fn new(hardware: Hardware, peers: Peers, resources: &'static Resources) -> Self {
+    pub(super) fn new(
+        hardware: Hardware,
+        peers: Peers,
+        report: &'static Report,
+        resources: &'static Resources,
+    ) -> Self {
         Self {
             stack: hardware.stack,
             rng: Rng::new(),
@@ -43,6 +50,7 @@ impl Context {
             settings: peers.settings,
             clock: peers.clock,
             wifi: peers.wifi,
+            report,
             resources,
         }
     }

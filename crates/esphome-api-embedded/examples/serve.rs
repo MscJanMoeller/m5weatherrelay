@@ -194,6 +194,7 @@ fn serve(mut stream: TcpStream, shared: &Mutex<Shared>, entities: &Demo) -> std:
         None => Session::unprovisioned(&IDENTITY, random_bytes()),
     };
     session.request_time();
+    let mut heard = Instant::now();
     loop {
         if started_with.is_none() && !shared.lock().unwrap().provisioning_open {
             session.close_provisioning();
@@ -232,8 +233,18 @@ fn serve(mut stream: TcpStream, shared: &Mutex<Shared>, entities: &Demo) -> std:
         }
         match stream.read(session.receive_buffer()) {
             Ok(0) => return Ok(()),
-            Ok(len) => session.received(len),
+            Ok(len) => {
+                session.received(len);
+                heard = Instant::now();
+            }
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                // A client only pings a silent server, so ask a quiet client for a sign of life.
+                if heard.elapsed() > Duration::from_secs(90) {
+                    return Ok(());
+                }
+                if heard.elapsed() > Duration::from_secs(30) {
+                    session.request_ping();
+                }
                 session.request_states();
                 for (level, line) in [
                     (LogLevel::Warn, "demo warning"),

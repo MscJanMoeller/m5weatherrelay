@@ -1,6 +1,8 @@
 //! Owns the OLED: feeds the button and the other services' state into the `Controller`,
-//! draws the screen when it changes and carries out the commands the controller returns.
+//! draws the screen when it changes and carries out the commands the controller returns. A
+//! failing button or panel is retried; the rest of the relay keeps running.
 
+use display_interface::DisplayError;
 use display_interface_spi::SPIInterface;
 use embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as Raw;
@@ -19,9 +21,12 @@ use super::{
     task::{Hardware, Peers},
 };
 use crate::platform::{I2cDevice, io_expander::button_pressed};
+use crate::{log, log_warn};
 
 /// The button and the status banners react within a few frames.
 const FRAME_INTERVAL: Duration = Duration::from_millis(20);
+/// Pause before a failed panel is restarted.
+const DISPLAY_RETRY: Duration = Duration::from_secs(1);
 
 type Display = Ssd1306Async<
     SPIInterface<SpiDevice<'static, Raw, Spi<'static, Async>, Output<'static>>, Output<'static>>,
@@ -29,41 +34,76 @@ type Display = Ssd1306Async<
     BufferedGraphicsModeAsync<DisplaySize64x48>,
 >;
 
+/// Logs a fault that is checked again and again only when it starts and when it ends.
+struct Fault {
+    what: &'static str,
+    failing: bool,
+}
+
+impl Fault {
+    const fn new(what: &'static str) -> Self {
+        Self {
+            what,
+            failing: false,
+        }
+    }
+
+    fn check<T, E: core::fmt::Debug>(&mut self, result: Result<T, E>) -> Option<T> {
+        match result {
+            Ok(value) => {
+                if core::mem::take(&mut self.failing) {
+                    log!("HMI: {} works again", self.what);
+                }
+                Some(value)
+            }
+            Err(error) => {
+                if !core::mem::replace(&mut self.failing, true) {
+                    log_warn!("HMI: {} failed: {:?}", self.what, error);
+                }
+                None
+            }
+        }
+    }
+}
+
 pub(super) struct Service {
     display: Display,
-    // Owned so that the panel's reset line stays driven.
-    _reset: Output<'static>,
+    reset: Output<'static>,
     io_expander: I2cDevice,
     peers: Peers,
 }
 
 impl Service {
-    /// Releases the panel's reset and initializes it.
     pub async fn new(hardware: Hardware, peers: Peers, resources: &'static Resources) -> Self {
         let Hardware {
             bus,
             chip_select,
             data_command,
-            mut reset,
+            reset,
             io_expander,
         } = hardware;
-        Timer::after(Duration::from_millis(10)).await;
-        reset.set_high();
-        Timer::after(Duration::from_millis(10)).await;
-        let mut display = Ssd1306Async::new(
+        let display = Ssd1306Async::new(
             SPIInterface::new(SpiDevice::new(bus, chip_select), data_command),
             DisplaySize64x48,
             DISPLAY_ROTATION,
         )
         .into_buffered_graphics_mode();
-        display.init().await.expect("OLED initialization failed");
         resources.ready.publish();
         Self {
             display,
-            _reset: reset,
+            reset,
             io_expander,
             peers,
         }
+    }
+
+    /// Resets the panel and initializes it.
+    async fn start_display(&mut self) -> Result<(), DisplayError> {
+        self.reset.set_low();
+        Timer::after(Duration::from_millis(10)).await;
+        self.reset.set_high();
+        Timer::after(Duration::from_millis(10)).await;
+        self.display.init().await
     }
 
     pub async fn run(mut self) -> ! {
@@ -83,6 +123,10 @@ impl Service {
         let mut measurements = feed.get().await;
         let mut ticker = Ticker::every(FRAME_INTERVAL);
         let mut previous = None;
+        let mut button = Fault::new("button");
+        let mut panel = Fault::new("OLED");
+        // When to (re)start the panel; `None` while it works.
+        let mut display_start_at = Some(Instant::now());
         loop {
             let now_ms = Instant::now().as_millis();
             if let Some(status) = storage.try_changed() {
@@ -100,15 +144,28 @@ impl Service {
             if let Some(latest) = feed.try_changed() {
                 measurements = latest;
             }
-            let pressed =
-                button_pressed(&mut self.io_expander).expect("Unit C6L button read failed");
-            let command = controller.tick(pressed, now_ms, &measurements);
+            // A failed read is skipped, so it does not look like a released button.
+            let command = button
+                .check(button_pressed(&mut self.io_expander))
+                .and_then(|pressed| controller.tick(pressed, now_ms, &measurements));
+            if display_start_at.is_some_and(|at| Instant::now() >= at) {
+                match self.start_display().await {
+                    Ok(()) => {
+                        display_start_at = None;
+                        previous = None;
+                    }
+                    Err(error) => {
+                        panel.check::<(), _>(Err(error));
+                        display_start_at = Some(Instant::now() + DISPLAY_RETRY);
+                    }
+                }
+            }
             let screen = controller.screen(&measurements, now_ms);
-            if previous.as_ref() != Some(&screen) {
-                draw_screen(&mut self.display, &screen)
-                    .await
-                    .expect("OLED update failed");
-                previous = Some(screen);
+            if display_start_at.is_none() && previous.as_ref() != Some(&screen) {
+                match panel.check(draw_screen(&mut self.display, &screen).await) {
+                    Some(()) => previous = Some(screen),
+                    None => display_start_at = Some(Instant::now() + DISPLAY_RETRY),
+                }
             }
             // Run after the redraw so the "resetting" banner is on the display first.
             match command {

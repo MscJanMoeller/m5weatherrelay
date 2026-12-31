@@ -28,6 +28,7 @@ use super::{
     service::Context,
     wizard::WIZARD,
 };
+use crate::platform::crash::Report;
 use crate::platform::log::{self as history, Level, Line, Next};
 use crate::services::{
     rf::{Measurements, sensor_identity},
@@ -35,7 +36,10 @@ use crate::services::{
 };
 use crate::{log, log_warn};
 
-/// Home Assistant pings every 20 seconds.
+/// Home Assistant pings only a silent device, so the relay, which keeps sending states, pings a
+/// client that has been quiet this long.
+const PING_AFTER: Duration = Duration::from_secs(30);
+/// A client that stays quiet this long is gone.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const KEEP_ALIVE: Duration = Duration::from_secs(30);
 const STATE_REFRESH: Duration = Duration::from_secs(30);
@@ -100,6 +104,7 @@ async fn serve(socket: &mut TcpSocket<'_>, service: Context) -> Result<(), Error
     let mut cursor = None;
     let mut line = Line::EMPTY;
     let mut heard = Instant::now();
+    let mut pinged = false;
     let mut refreshed = heard;
     let mut time_asked = heard;
     session.request_time();
@@ -116,7 +121,7 @@ async fn serve(socket: &mut TcpSocket<'_>, service: Context) -> Result<(), Error
         if current != names {
             return Ok(());
         }
-        forward_logs(socket, &mut session, &mut cursor, &mut line).await?;
+        forward_logs(socket, &mut session, &mut cursor, &mut line, service.report).await?;
         if let Some(command) = session.take_command() {
             let entities = relay_entities(service, &measurements, &current);
             apply(service, &entities, &command).await;
@@ -152,6 +157,7 @@ async fn serve(socket: &mut TcpSocket<'_>, service: Context) -> Result<(), Error
             Either4::First(Ok(length)) => {
                 session.received(length);
                 heard = Instant::now();
+                pinged = false;
             }
             Either4::First(Err(error)) => return Err(error),
             Either4::Second(latest) => {
@@ -164,6 +170,10 @@ async fn serve(socket: &mut TcpSocket<'_>, service: Context) -> Result<(), Error
             Either4::Fourth(()) => {
                 if heard.elapsed() >= IDLE_TIMEOUT {
                     return Ok(());
+                }
+                if !pinged && heard.elapsed() >= PING_AFTER {
+                    pinged = true;
+                    session.request_ping();
                 }
                 if refreshed.elapsed() >= STATE_REFRESH {
                     refreshed = Instant::now();
@@ -193,6 +203,7 @@ fn relay_entities<'a>(
             .stack
             .config_v4()
             .map(|config| config.address.address()),
+        last_restart: &service.report.summary,
     }
 }
 
@@ -251,19 +262,29 @@ async fn write_all(socket: &mut TcpSocket<'_>, mut frame: &[u8]) -> Result<(), E
 
 /// Forwards the log lines the client subscribed to, once the session has nothing else to send.
 ///
-/// A subscription starts at the end of the log, so lines from before it are not replayed. A
-/// client that reads too slowly to keep up is told how many lines it missed.
+/// A new subscription first gets the last crash, which happened before anyone could subscribe,
+/// and then the lines logged from now on. A client that reads too slowly to keep up is told how
+/// many lines it missed.
 async fn forward_logs(
     socket: &mut TcpSocket<'_>,
     session: &mut Session<'_>,
     cursor: &mut Option<u64>,
     line: &mut Line,
+    report: &Report,
 ) -> Result<(), Error> {
     if session.log_level() == LogLevel::None {
         *cursor = None;
         return Ok(());
     }
-    let cursor = cursor.get_or_insert_with(history::head);
+    let cursor = match cursor {
+        Some(cursor) => cursor,
+        None => {
+            for detail in &report.details {
+                send_line(socket, session, detail).await?;
+            }
+            cursor.insert(history::head())
+        }
+    };
     loop {
         match history::next(cursor, line) {
             None => return Ok(()),
@@ -272,15 +293,25 @@ async fn forward_logs(
             }
             Some(Next::Line) => {}
         }
-        let level = match line.level {
-            Level::Error => LogLevel::Error,
-            Level::Warn => LogLevel::Warn,
-            Level::Info => LogLevel::Info,
-        };
-        if let Some(frame) = session.log_frame(level, line.text.as_bytes()) {
-            write_all(socket, frame).await?;
-        }
+        send_line(socket, session, line).await?;
     }
+}
+
+/// Writes a log line if the client asked for lines of its level.
+async fn send_line(
+    socket: &mut TcpSocket<'_>,
+    session: &mut Session<'_>,
+    line: &Line,
+) -> Result<(), Error> {
+    let level = match line.level {
+        Level::Error => LogLevel::Error,
+        Level::Warn => LogLevel::Warn,
+        Level::Info => LogLevel::Info,
+    };
+    if let Some(frame) = session.log_frame(level, line.text.as_bytes()) {
+        write_all(socket, frame).await?;
+    }
+    Ok(())
 }
 
 /// Hands a key from a client to the settings service and tells the session how it went.

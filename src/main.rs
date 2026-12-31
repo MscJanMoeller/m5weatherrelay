@@ -8,7 +8,6 @@ use core::cell::RefCell;
 
 use embassy_executor::Spawner;
 use embassy_sync::mutex::Mutex;
-use esp_backtrace as _;
 use esp_hal::{
     clock::CpuClock,
     gpio::{Input, InputConfig, Level, Output, OutputConfig},
@@ -19,8 +18,8 @@ use esp_hal::{
     timer::timg::TimerGroup,
 };
 use m5weatherrelay::{
-    log,
-    platform::{I2cBus, I2cDevice, SpiBus, io_expander},
+    log, log_error,
+    platform::{I2cBus, I2cDevice, SpiBus, crash, io_expander, watchdog},
     services::{
         clock::{self, ClockHandle},
         esphome::{self, EsphomeHandle},
@@ -35,6 +34,24 @@ use rf_sensor::{SensorModelKey, model::DeviceId};
 use static_cell::StaticCell;
 
 esp_bootloader_esp_idf::esp_app_desc!();
+
+/// A panic or CPU exception is recorded for the next start, which reports it, and the chip
+/// restarts.
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    crash::record_and_restart(info, env!("CARGO_PKG_VERSION"), build_id())
+}
+
+/// The start of the SHA-256 of the ELF file, which `espflash` writes into the app descriptor.
+/// `scripts/decode_crash.py` checks a rebuilt ELF file against it.
+fn build_id() -> [u8; 8] {
+    // SAFETY: the descriptor is never written. The read is volatile because the compiler only
+    // knows the zeros that were compiled in.
+    let descriptor = unsafe { core::ptr::read_volatile(&raw const ESP_APP_DESC) };
+    let mut id = [0; 8];
+    id.copy_from_slice(&descriptor.app_elf_sha256()[..8]);
+    id
+}
 
 // The services' communication primitives.
 static SETTINGS: settings::Resources = settings::Resources::new();
@@ -52,7 +69,22 @@ async fn main(spawner: Spawner) {
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
     esp_alloc::heap_allocator!(size: 64 * 1024);
     esp_rtos::start(TimerGroup::new(p.TIMG0).timer0, p.FROM_CPU_INTR0);
-    log!("M5WeatherRelay: starting");
+    // Enabled first, so that it also covers a hang during startup.
+    spawner.spawn(
+        watchdog::task(watchdog::enable(p.TIMG1)).expect("the watchdog task is spawned once"),
+    );
+    // Why the relay restarted, which the log and Home Assistant show.
+    static REPORT: StaticCell<crash::Report> = StaticCell::new();
+    let report: &'static crash::Report = REPORT.init(crash::take_report());
+    log!(
+        "M5WeatherRelay: starting version {} build {}, last restart: {}",
+        env!("CARGO_PKG_VERSION"),
+        crash::hex(build_id()),
+        report.summary
+    );
+    for line in &report.details {
+        log_error!("{}", line.text);
+    }
     log!("Hold the button for 3 seconds to authorize Wi-Fi setup");
 
     // Keep BLE discoverable with Wi-Fi active on the current radio driver.
@@ -176,6 +208,7 @@ async fn main(spawner: Spawner) {
                 clock,
                 wifi,
             },
+            report,
             &ESPHOME,
         )
         .expect("the ESPHome task is spawned once"),

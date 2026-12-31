@@ -1,7 +1,8 @@
 //! The Unit C6L's I/O expander, which wires up the radio front end and the user button.
 //!
 //! The RF service and the HMI service each reach it through their own `I2cDevice` on the
-//! shared I2C bus. The RF service is the only one that writes the output register.
+//! shared I2C bus. `main` initializes it, and the RF service does so again when it restarts
+//! the radio; the RF service is the only one that writes the output register.
 
 use embedded_hal::i2c::I2c;
 

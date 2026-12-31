@@ -2652,6 +2652,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "sx1262"
 version = "0.3.0"
+source = "git+https://github.com/MscJanMoeller/SX1262.git?rev=448f6afc49f05af09b10c5aa48bccb8ab3bce5ba#448f6afc49f05af09b10c5aa48bccb8ab3bce5ba"
 dependencies = [
  "bitflags 2.13.2",
  "embedded-hal 1.0.0",

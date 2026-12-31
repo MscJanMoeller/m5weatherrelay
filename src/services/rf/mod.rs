@@ -4,11 +4,13 @@
 //! `MeasurementsReceiver`, the `Measurements` it publishes (with `Device` and `Freshness`),
 //! and the `Resources`, `Config`, `Hardware` and `task` that `main` wires up.
 //!
-//! `sensors` is the registry of enabled sensors and `measurements` is what they report;
-//! both are target independent. `service` runs the radio on the hardware.
+//! `sensors` is the registry of enabled sensors, `measurements` is what they report and
+//! `health` decides when the radio is restarted; all are target independent. `service` runs the
+//! radio on the hardware.
 
 use rf_receiver::sx1262::{BoardConfig, RegulatorMode, TcxoVoltage};
 
+mod health;
 mod measurements;
 mod sensors;
 

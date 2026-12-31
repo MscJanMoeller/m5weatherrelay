@@ -1,6 +1,10 @@
 [build]
 target = "riscv32imac-unknown-none-elf"
 
+[env]
+# The bootloader crate would otherwise stamp the current time into every build.
+SOURCE_DATE_EPOCH = { value = "0", force = true }
+
 [target.riscv32imac-unknown-none-elf]
 runner = "espflash flash --port COM3 --monitor --partition-table partitions.csv"
 rustflags = ["-C", "link-arg=-Tlinkall.x", "-C", "force-frame-pointers"]

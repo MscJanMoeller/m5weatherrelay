@@ -24,7 +24,8 @@ pub(super) const WIZARD: &str = concat!(
     r#"{"key":576956377,"platform":"sensor"},"#,
     r#"{"key":526623520,"platform":"text_sensor"},"#,
     r#"{"key":543401139,"platform":"sensor"},"#,
-    r#"{"key":761510186,"platform":"sensor"}]}"#,
+    r#"{"key":761510186,"platform":"sensor"},"#,
+    r#"{"key":778287805,"platform":"text_sensor"}]}"#,
     "]}",
 );
 

@@ -1,0 +1,4 @@
+# Every checkout has the same bytes, so that a tag rebuilds the identical firmware: the hashes
+# of the sources are part of the symbol names in the ELF file.
+* text=auto eol=lf
+*.key binary

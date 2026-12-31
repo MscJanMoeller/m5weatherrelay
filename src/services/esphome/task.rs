@@ -3,6 +3,7 @@
 use embassy_net::Stack;
 
 use super::{resources::Resources, service::Context};
+use crate::platform::crash::Report;
 use crate::services::{
     clock::ClockHandle, rf::RfHandle, settings::SettingsHandle, wifi::WifiHandle,
 };
@@ -23,6 +24,11 @@ pub struct Peers {
 }
 
 #[embassy_executor::task]
-pub async fn task(hardware: Hardware, peers: Peers, resources: &'static Resources) {
-    Context::new(hardware, peers, resources).run().await
+pub async fn task(
+    hardware: Hardware,
+    peers: Peers,
+    report: &'static Report,
+    resources: &'static Resources,
+) {
+    Context::new(hardware, peers, report, resources).run().await
 }

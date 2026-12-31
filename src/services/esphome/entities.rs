@@ -45,6 +45,8 @@ pub struct RelayEntities<'a> {
     /// `None` while not connected.
     pub wifi_dbm: Option<i32>,
     pub address: Option<Ipv4Addr>,
+    /// Why the relay last restarted.
+    pub last_restart: &'a str,
 }
 
 /// What a client asked for and the relay agrees to.
@@ -75,10 +77,11 @@ enum Item {
     IpAddress,
     PacketsReceived,
     PacketsRejected,
+    LastRestart,
 }
 
 impl Item {
-    const ALL: [Item; 8] = [
+    const ALL: [Item; 9] = [
         Item::HomeSensor,
         Item::DeviceName,
         Item::Hostname,
@@ -87,6 +90,7 @@ impl Item {
         Item::IpAddress,
         Item::PacketsReceived,
         Item::PacketsRejected,
+        Item::LastRestart,
     ];
 
     /// Part of the entity key; never renumber, or Home Assistant loses its history.
@@ -100,6 +104,7 @@ impl Item {
             Item::IpAddress => 6,
             Item::PacketsReceived => 7,
             Item::PacketsRejected => 8,
+            Item::LastRestart => 9,
         }
     }
 
@@ -244,6 +249,11 @@ impl<'a> RelayEntities<'a> {
                 Category::Diagnostic,
                 counter_kind(TotalIncreasing),
             ),
+            Item::LastRestart => (
+                "Last restart",
+                Category::Diagnostic,
+                EntityKind::TextSensor { device_class: "" },
+            ),
         };
         Entity {
             key: item.key(),
@@ -276,6 +286,7 @@ impl<'a> RelayEntities<'a> {
             })),
             Item::PacketsReceived => Value::Sensor(Some(reception.accepted as f32)),
             Item::PacketsRejected => Value::Sensor(Some(reception.rejected as f32)),
+            Item::LastRestart => Value::TextSensor(text(self.last_restart)),
         }
     }
 
@@ -528,6 +539,7 @@ mod tests {
             now_ms: 0,
             wifi_dbm: None,
             address: None,
+            last_restart: "power on",
         }
     }
 
@@ -549,14 +561,14 @@ mod tests {
         let measurements = two_devices();
         let names = DeviceNames::default();
         let entities = entities(&measurements, &names);
-        assert_eq!(entities.count(), 22);
+        assert_eq!(entities.count(), 23);
         let name = |index| label(&entities, index);
         assert_eq!(name(0), "weather 000001 Temperature");
         assert_eq!(name(10), "weather 000001 Rain");
         assert_eq!(name(11), "weather 000001 Last seen");
         assert_eq!(name(12), "weather 2b3c4d Temperature");
         assert_eq!(name(13), "weather 2b3c4d Last seen");
-        let relay_names: std::vec::Vec<_> = (14..22).map(name).collect();
+        let relay_names: std::vec::Vec<_> = (14..23).map(name).collect();
         assert_eq!(
             relay_names,
             [
@@ -568,10 +580,11 @@ mod tests {
                 "IP address",
                 "Packets received",
                 "Packets rejected",
+                "Last restart",
             ]
         );
-        assert!(entities.entity(22).is_none());
-        assert!(entities.reading(22).is_none());
+        assert!(entities.entity(23).is_none());
+        assert!(entities.reading(23).is_none());
     }
 
     #[test]
@@ -582,7 +595,7 @@ mod tests {
         let keys: HashSet<u32> = (0..entities.count())
             .map(|index| entities.entity(index).unwrap().key)
             .collect();
-        assert_eq!(keys.len(), 22);
+        assert_eq!(keys.len(), 23);
         for index in 0..entities.count() {
             assert_eq!(
                 entities.entity(index).unwrap().key,
@@ -603,6 +616,7 @@ mod tests {
         assert_eq!(key(19), 0x1f63_a320);
         assert_eq!(key(20), 0x2063_a4b3);
         assert_eq!(key(21), 0x2d63_b92a);
+        assert_eq!(key(22), 0x2e63_babd);
     }
 
     #[test]
@@ -769,6 +783,10 @@ mod tests {
         );
         assert_eq!(diagnostics(Item::PacketsReceived), Value::Sensor(Some(2.0)));
         assert_eq!(diagnostics(Item::PacketsRejected), Value::Sensor(Some(2.0)));
+        assert_eq!(
+            diagnostics(Item::LastRestart),
+            Value::TextSensor(text("power on"))
+        );
         let offline = RelayEntities {
             wifi_dbm: None,
             address: None,

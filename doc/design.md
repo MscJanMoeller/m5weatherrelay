@@ -47,8 +47,8 @@ primitives), `handle` (`Copy` public API), `messages`, `service` (logic) and
   peripherals, spawn. The one startup dependency: Wi-Fi starts after the settings
   are loaded.
 - [`src/platform`](../src/platform) holds chip and board code: flash partitions,
-  eFuse and entropy, I/O expander and the log. The log keeps a ring of recent
-  lines that the API forwards.
+  eFuse and entropy, I/O expander, watchdog, crash record and the log. The log keeps
+  a ring of recent lines that the API forwards.
 
 ## Measurements
 
@@ -76,6 +76,8 @@ The ESPHome Native API needs no broker and no custom integration. The protocol i
   the entities again.
 - Two connections are served, so that a reconnect works while the old connection
   closes.
+- Clients ping only a silent device. The relay is never silent for long, so it
+  pings a client that has been quiet for 30 s and drops it after 90 s.
 - There is no real-time clock: the client is asked for its time. *Last seen* is an
   entity of its own because API states carry no timestamp.
 
@@ -107,6 +109,45 @@ records, `keymeta` for the pinned key slot and the reset guard.
   automatically; the relay continues with what is in RAM.
 - An interrupted reset must be repeated.
 
+## Failures
+
+The relay recovers by itself.
+
+| Failure | Reaction |
+| --- | --- |
+| Panic, CPU exception, stack overflow | Record it, restart after 2 s (panic handler in `main`) |
+| Executor stalled, e.g. a blocking wait that never ends | Hardware watchdog restarts after 10 s |
+| Radio or I/O expander error | Radio restarted after 10 s, until it works |
+| No sensor heard for 5 minutes | Radio restarted |
+| Button or OLED error | Logged once and retried |
+
+The watchdog only watches the executor: a single task that hangs in an `await` is
+not detected.
+
+[`platform::crash`](../src/platform/crash.rs) keeps the record of a panic in RTC
+memory, which survives a restart but not a power loss. The next start reports it,
+with what reset the chip, in the *Last restart* entity and the log. A new log
+subscription gets the last crash first.
+
+The record carries the version, which names the tag to rebuild, and the start of
+the ELF file's SHA-256, which `espflash` writes into the app descriptor.
+[`scripts/decode_crash.py`](../scripts/decode_crash.py) checks the rebuilt ELF file
+against it. Function names are resolved on the PC: a table of them in flash would
+cost about 600 KB and lack line numbers and inlined calls.
+
+## Reproducible builds
+
+A tag has to rebuild the identical ELF file. Pinned are the toolchain
+([rust-toolchain.toml](../rust-toolchain.toml)), the crates (`Cargo.lock`), the
+revision of the `sx1262` driver, the build time in the app descriptor
+(`SOURCE_DATE_EPOCH`) and LF line endings ([.gitattributes](../.gitattributes)),
+as hashes of the sources end up in symbol names. `trim-paths` removes the folders
+of the PC from code and debug info. Path separators remain, so this holds on
+Windows, not across operating systems.
+
+The version is the one in `Cargo.toml`, so no build script has to ask git. The
+ELF hash tells builds of the same version apart.
+
 ## HMI
 
 [`hmi::Controller`](../src/services/hmi/controller.rs) is pure: events in, screen
@@ -136,34 +177,25 @@ The radio listens on one profile at a time.
 
 ## Open items
 
-Reliability
-
-1. A panic freezes the relay until power-cycled: `esp-backtrace` loops forever and
-   all watchdogs are off. Reset on panic and enable a watchdog.
-2. A single I2C or SPI error panics (button read, OLED update, radio access). Log,
-   retry and re-initialize instead.
-3. A silent radio goes unnoticed. Re-initialize it after some minutes without
-   packets.
-
 Build and maintenance
 
-4. `sx1262` is a path dependency. Pin it as a git dependency with a revision.
-5. No CI (tests, clippy, fmt, firmware build, license check); needs item 4.
-6. The default home sensor ID and the serial port `COM3` are specific to one setup.
+1. No CI (tests, clippy, fmt, firmware build, license check).
+2. The default home sensor ID and the serial port `COM3` are specific to one setup.
 
 Usability
 
-7. Blank or dim the OLED when idle, wake it with the button. It shows static
+3. Blank or dim the OLED when idle, wake it with the button. It shows static
    content around the clock and can burn in.
-8. Report the signal strength of each sensor, to help place the relay.
-9. Use the first received sensor as home sensor until one is chosen.
-10. Show on the display what releasing or holding the button will do.
-11. Show IP address and host name on a status screen.
-12. Offer a restart button in Home Assistant.
+4. Report the signal strength of each sensor, to help place the relay.
+5. Use the first received sensor as home sensor until one is chosen.
+6. Show on the display what releasing or holding the button will do.
+7. Show IP address and host name on a status screen.
+8. Offer a restart button in Home Assistant.
 
 Not validated or not implemented
 
 - 433, 915 and 920 MHz; power loss while writing settings; measurement accuracy
   against a reference.
+- Recovery from I2C and SPI errors on hardware.
 - Secure boot and flash encryption.
 - OTA updates (the partition table has one app slot), WS80 and WS85.
