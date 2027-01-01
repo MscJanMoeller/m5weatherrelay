@@ -1,4 +1,4 @@
-//! The subset of the ESPHome Native API messages a sensor-only device needs.
+//! The subset of the ESPHome Native API messages the session needs.
 //!
 //! Messages are declared with `femtopb`, which borrows strings from the
 //! buffer they are decoded from and encodes without allocating. Messages
@@ -16,23 +16,48 @@ pub const DEVICE_INFO_REQUEST: u16 = 9;
 pub const DEVICE_INFO_RESPONSE: u16 = 10;
 pub const LIST_ENTITIES_REQUEST: u16 = 11;
 pub const LIST_ENTITIES_BINARY_SENSOR_RESPONSE: u16 = 12;
+pub const LIST_ENTITIES_COVER_RESPONSE: u16 = 13;
+pub const LIST_ENTITIES_FAN_RESPONSE: u16 = 14;
+pub const LIST_ENTITIES_LIGHT_RESPONSE: u16 = 15;
 pub const LIST_ENTITIES_SENSOR_RESPONSE: u16 = 16;
+pub const LIST_ENTITIES_SWITCH_RESPONSE: u16 = 17;
 pub const LIST_ENTITIES_TEXT_SENSOR_RESPONSE: u16 = 18;
 pub const LIST_ENTITIES_DONE_RESPONSE: u16 = 19;
 pub const SUBSCRIBE_STATES_REQUEST: u16 = 20;
 pub const BINARY_SENSOR_STATE_RESPONSE: u16 = 21;
+pub const COVER_STATE_RESPONSE: u16 = 22;
+pub const FAN_STATE_RESPONSE: u16 = 23;
+pub const LIGHT_STATE_RESPONSE: u16 = 24;
 pub const SENSOR_STATE_RESPONSE: u16 = 25;
+pub const SWITCH_STATE_RESPONSE: u16 = 26;
 pub const TEXT_SENSOR_STATE_RESPONSE: u16 = 27;
 pub const SUBSCRIBE_LOGS_REQUEST: u16 = 28;
 pub const SUBSCRIBE_LOGS_RESPONSE: u16 = 29;
+pub const COVER_COMMAND_REQUEST: u16 = 30;
+pub const FAN_COMMAND_REQUEST: u16 = 31;
+pub const LIGHT_COMMAND_REQUEST: u16 = 32;
+pub const SWITCH_COMMAND_REQUEST: u16 = 33;
 pub const GET_TIME_REQUEST: u16 = 36;
 pub const GET_TIME_RESPONSE: u16 = 37;
+pub const LIST_ENTITIES_CLIMATE_RESPONSE: u16 = 46;
+pub const CLIMATE_STATE_RESPONSE: u16 = 47;
+pub const CLIMATE_COMMAND_REQUEST: u16 = 48;
+pub const LIST_ENTITIES_NUMBER_RESPONSE: u16 = 49;
+pub const NUMBER_STATE_RESPONSE: u16 = 50;
+pub const NUMBER_COMMAND_REQUEST: u16 = 51;
 pub const LIST_ENTITIES_SELECT_RESPONSE: u16 = 52;
 pub const SELECT_STATE_RESPONSE: u16 = 53;
 pub const SELECT_COMMAND_REQUEST: u16 = 54;
+pub const LIST_ENTITIES_LOCK_RESPONSE: u16 = 58;
+pub const LOCK_STATE_RESPONSE: u16 = 59;
+pub const LOCK_COMMAND_REQUEST: u16 = 60;
+pub const LIST_ENTITIES_BUTTON_RESPONSE: u16 = 61;
+pub const BUTTON_COMMAND_REQUEST: u16 = 62;
 pub const LIST_ENTITIES_TEXT_RESPONSE: u16 = 97;
 pub const TEXT_STATE_RESPONSE: u16 = 98;
 pub const TEXT_COMMAND_REQUEST: u16 = 99;
+pub const LIST_ENTITIES_EVENT_RESPONSE: u16 = 107;
+pub const EVENT_RESPONSE: u16 = 108;
 pub const NOISE_ENCRYPTION_SET_KEY_REQUEST: u16 = 124;
 pub const NOISE_ENCRYPTION_SET_KEY_RESPONSE: u16 = 125;
 pub const DEVICE_CAPABILITIES_REQUEST: u16 = 149;
@@ -78,6 +103,71 @@ impl LogLevel {
     pub fn admits(self, line: LogLevel) -> bool {
         line != LogLevel::None && line <= self
     }
+}
+
+/// How a cover moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
+pub enum CoverOperation {
+    #[default]
+    Idle = 0,
+    Opening = 1,
+    Closing = 2,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
+pub enum LockState {
+    #[default]
+    Unknown = 0,
+    Locked = 1,
+    Unlocked = 2,
+    Jammed = 3,
+    Locking = 4,
+    Unlocking = 5,
+    Opening = 6,
+    Open = 7,
+}
+
+/// What a client wants a lock to do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
+pub enum LockAction {
+    #[default]
+    Unlock = 0,
+    Lock = 1,
+    /// Unlatch the door.
+    Open = 2,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
+pub enum ColorMode {
+    #[default]
+    Unknown = 0,
+    OnOff = 1,
+    Brightness = 3,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
+pub enum ClimateMode {
+    #[default]
+    Off = 0,
+    HeatCool = 1,
+    Cool = 2,
+    Heat = 3,
+    FanOnly = 4,
+    Dry = 5,
+    Auto = 6,
+}
+
+/// What a thermostat is doing right now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
+pub enum ClimateAction {
+    #[default]
+    Off = 0,
+    Cooling = 2,
+    Heating = 3,
+    Idle = 4,
+    Drying = 5,
+    Fan = 6,
+    Defrosting = 7,
 }
 
 /// Why the device asks a client to disconnect.
@@ -169,6 +259,7 @@ pub struct ListEntitiesBinarySensorResponse<'a> {
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
 
+/// The state of a sensor or a number.
 #[derive(Clone, Debug, PartialEq, femtopb::Message)]
 pub struct SensorStateResponse<'a> {
     #[femtopb(fixed32, tag = 1)]
@@ -255,6 +346,343 @@ pub struct TextCommandRequest<'a> {
     pub key: u32,
     #[femtopb(string, tag = 2)]
     pub state: &'a str,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct ListEntitiesButtonResponse<'a> {
+    #[femtopb(fixed32, tag = 2)]
+    pub key: u32,
+    #[femtopb(string, tag = 3)]
+    pub name: &'a str,
+    #[femtopb(enumeration, tag = 7)]
+    pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(string, tag = 8)]
+    pub device_class: &'a str,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+/// A client's wish to press a button.
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct ButtonCommandRequest<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct ListEntitiesSwitchResponse<'a> {
+    #[femtopb(fixed32, tag = 2)]
+    pub key: u32,
+    #[femtopb(string, tag = 3)]
+    pub name: &'a str,
+    #[femtopb(enumeration, tag = 8)]
+    pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(string, tag = 9)]
+    pub device_class: &'a str,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct SwitchStateResponse<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(bool, tag = 2)]
+    pub state: bool,
+    #[femtopb(bool, tag = 4)]
+    pub missing_state: bool,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct SwitchCommandRequest<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(bool, tag = 2)]
+    pub state: bool,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct ListEntitiesNumberResponse<'a> {
+    #[femtopb(fixed32, tag = 2)]
+    pub key: u32,
+    #[femtopb(string, tag = 3)]
+    pub name: &'a str,
+    #[femtopb(float, tag = 6)]
+    pub min_value: f32,
+    #[femtopb(float, tag = 7)]
+    pub max_value: f32,
+    #[femtopb(float, tag = 8)]
+    pub step: f32,
+    #[femtopb(enumeration, tag = 10)]
+    pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(string, tag = 11)]
+    pub unit_of_measurement: &'a str,
+    #[femtopb(string, tag = 13)]
+    pub device_class: &'a str,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct NumberCommandRequest<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(float, tag = 2)]
+    pub state: f32,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct ListEntitiesLightResponse<'a> {
+    #[femtopb(fixed32, tag = 2)]
+    pub key: u32,
+    #[femtopb(string, tag = 3)]
+    pub name: &'a str,
+    #[femtopb(enumeration, repeated, tag = 12)]
+    pub supported_color_modes: Repeated<'a, EnumValue<ColorMode>, item_encoding::Enum<ColorMode>>,
+    #[femtopb(enumeration, tag = 15)]
+    pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct LightStateResponse<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(bool, tag = 2)]
+    pub state: bool,
+    #[femtopb(float, tag = 3)]
+    pub brightness: f32,
+    #[femtopb(enumeration, tag = 11)]
+    pub color_mode: EnumValue<ColorMode>,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct LightCommandRequest<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(bool, tag = 2)]
+    pub has_state: bool,
+    #[femtopb(bool, tag = 3)]
+    pub state: bool,
+    #[femtopb(bool, tag = 4)]
+    pub has_brightness: bool,
+    #[femtopb(float, tag = 5)]
+    pub brightness: f32,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct ListEntitiesCoverResponse<'a> {
+    #[femtopb(fixed32, tag = 2)]
+    pub key: u32,
+    #[femtopb(string, tag = 3)]
+    pub name: &'a str,
+    #[femtopb(bool, tag = 6)]
+    pub supports_position: bool,
+    #[femtopb(string, tag = 8)]
+    pub device_class: &'a str,
+    #[femtopb(enumeration, tag = 11)]
+    pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(bool, tag = 12)]
+    pub supports_stop: bool,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct CoverStateResponse<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(float, tag = 3)]
+    pub position: f32,
+    #[femtopb(enumeration, tag = 5)]
+    pub current_operation: EnumValue<CoverOperation>,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct CoverCommandRequest<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(bool, tag = 4)]
+    pub has_position: bool,
+    #[femtopb(float, tag = 5)]
+    pub position: f32,
+    #[femtopb(bool, tag = 8)]
+    pub stop: bool,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct ListEntitiesFanResponse<'a> {
+    #[femtopb(fixed32, tag = 2)]
+    pub key: u32,
+    #[femtopb(string, tag = 3)]
+    pub name: &'a str,
+    #[femtopb(bool, tag = 6)]
+    pub supports_speed: bool,
+    #[femtopb(int32, tag = 8)]
+    pub supported_speed_count: i32,
+    #[femtopb(enumeration, tag = 11)]
+    pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct FanStateResponse<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(bool, tag = 2)]
+    pub state: bool,
+    #[femtopb(int32, tag = 6)]
+    pub speed_level: i32,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct FanCommandRequest<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(bool, tag = 2)]
+    pub has_state: bool,
+    #[femtopb(bool, tag = 3)]
+    pub state: bool,
+    #[femtopb(bool, tag = 10)]
+    pub has_speed_level: bool,
+    #[femtopb(int32, tag = 11)]
+    pub speed_level: i32,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct ListEntitiesLockResponse<'a> {
+    #[femtopb(fixed32, tag = 2)]
+    pub key: u32,
+    #[femtopb(string, tag = 3)]
+    pub name: &'a str,
+    #[femtopb(enumeration, tag = 7)]
+    pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(bool, tag = 9)]
+    pub supports_open: bool,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct LockStateResponse<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(enumeration, tag = 2)]
+    pub state: EnumValue<LockState>,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct LockCommandRequest<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(enumeration, tag = 2)]
+    pub command: EnumValue<LockAction>,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct ListEntitiesEventResponse<'a> {
+    #[femtopb(fixed32, tag = 2)]
+    pub key: u32,
+    #[femtopb(string, tag = 3)]
+    pub name: &'a str,
+    #[femtopb(enumeration, tag = 7)]
+    pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(string, tag = 8)]
+    pub device_class: &'a str,
+    #[femtopb(string, repeated, tag = 9)]
+    pub event_types: Repeated<'a, &'a str, item_encoding::String>,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct EventResponse<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(string, tag = 2)]
+    pub event_type: &'a str,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct ListEntitiesClimateResponse<'a> {
+    #[femtopb(fixed32, tag = 2)]
+    pub key: u32,
+    #[femtopb(string, tag = 3)]
+    pub name: &'a str,
+    #[femtopb(enumeration, repeated, tag = 7)]
+    pub supported_modes: Repeated<'a, EnumValue<ClimateMode>, item_encoding::Enum<ClimateMode>>,
+    #[femtopb(float, tag = 8)]
+    pub visual_min_temperature: f32,
+    #[femtopb(float, tag = 9)]
+    pub visual_max_temperature: f32,
+    #[femtopb(float, tag = 10)]
+    pub visual_target_temperature_step: f32,
+    #[femtopb(enumeration, tag = 20)]
+    pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(uint32, tag = 27)]
+    pub feature_flags: u32,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct ClimateStateResponse<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(enumeration, tag = 2)]
+    pub mode: EnumValue<ClimateMode>,
+    #[femtopb(float, tag = 3)]
+    pub current_temperature: f32,
+    #[femtopb(float, tag = 4)]
+    pub target_temperature: f32,
+    #[femtopb(enumeration, tag = 8)]
+    pub action: EnumValue<ClimateAction>,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct ClimateCommandRequest<'a> {
+    #[femtopb(fixed32, tag = 1)]
+    pub key: u32,
+    #[femtopb(bool, tag = 2)]
+    pub has_mode: bool,
+    #[femtopb(enumeration, tag = 3)]
+    pub mode: EnumValue<ClimateMode>,
+    #[femtopb(bool, tag = 4)]
+    pub has_target_temperature: bool,
+    #[femtopb(float, tag = 5)]
+    pub target_temperature: f32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -471,7 +899,7 @@ mod tests {
         expected.extend(b"timestamp");
         assert_eq!(encode(&sensor), expected);
 
-        let options = ["None", "A 000001"];
+        let options = ["None", "Option 1"];
         let select = ListEntitiesSelectResponse {
             key: 0x0102_0304,
             name: "Home",
@@ -484,7 +912,7 @@ mod tests {
         expected.extend([0x32, 4]);
         expected.extend(b"None");
         expected.extend([0x32, 8]);
-        expected.extend(b"A 000001");
+        expected.extend(b"Option 1");
         expected.extend([0x40, 1]);
         assert_eq!(encode(&select), expected);
 

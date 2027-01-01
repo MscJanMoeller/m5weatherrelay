@@ -14,15 +14,16 @@ use heapless::{String, Vec};
 use zeroize::Zeroize;
 
 use crate::base64;
-use crate::entity::{Category, Command, Entities, Kind, MAX_OPTIONS, Text, Value};
+use crate::entity::{Category, Command, Entities, Kind, Text, Value};
 use crate::frame::{self, NOISE, NOISE_HEADER_LEN, PLAINTEXT, PLAINTEXT_HEADER_MAX_LEN, Parsed};
-use crate::message::{self, DisconnectReason, EntityCategory, LogLevel};
+use crate::message::{self, ClimateMode, ColorMode, DisconnectReason, EntityCategory, LogLevel};
 use crate::noise::{self, HANDSHAKE_LEN, KEY_LEN, TAG_LEN, Transport};
 use crate::zstd;
 
 /// The largest frame a client may send; ESPHome clients only send small requests.
 const RX_CAPACITY: usize = 256;
-/// The largest frame the device sends: the device wizard, or else a device info response.
+/// The largest frame the device sends: the device wizard, a select with many options, or else a
+/// device info response.
 const TX_CAPACITY: usize = 1024;
 /// A Noise frame adds its header, the message header and the authentication tag to a message.
 const NOISE_OVERHEAD: usize = NOISE_HEADER_LEN + 4 + TAG_LEN;
@@ -40,6 +41,9 @@ const API_VERSION_MINOR: u32 = 19;
 const NOISE_PROLOGUE: &[u8] = b"NoiseAPIInit";
 const HANDSHAKE_OK: u8 = 0;
 const HANDSHAKE_ERROR: u8 = 1;
+/// The features a thermostat announces: it measures the temperature, and maybe reports its action.
+const CLIMATE_CURRENT_TEMPERATURE: u32 = 1 << 0;
+const CLIMATE_ACTION: u32 = 1 << 5;
 
 /// Who the device says it is.
 pub struct Identity<'a> {
@@ -285,6 +289,26 @@ impl<'a> Session<'a> {
         Some(&self.tx[..len])
     }
 
+    /// A frame announcing an event of the entity with this `key`, if the client subscribed to
+    /// states. `event_type` is one of the entity's [`Entities::options`].
+    ///
+    /// Call it like [`Self::log_frame`].
+    pub fn event_frame(&mut self, key: u32, event_type: &str) -> Option<&[u8]> {
+        // Only a client that proved the key can subscribe.
+        if self.stage != Stage::Open || self.job != Job::Idle || !self.subscribed {
+            return None;
+        }
+        let len = self.send(
+            message::EVENT_RESPONSE,
+            &message::EventResponse {
+                key,
+                event_type,
+                ..Default::default()
+            },
+        )?;
+        Some(&self.tx[..len])
+    }
+
     /// A key a client asked to store. Answer with [`Self::key_stored`].
     pub fn take_key_update(&mut self) -> Option<[u8; KEY_LEN]> {
         match core::mem::replace(&mut self.key, KeyUpdate::Storing) {
@@ -504,9 +528,6 @@ impl<'a> Session<'a> {
                     }
                     _ => Incoming::Message(id),
                 },
-                message::SELECT_COMMAND_REQUEST | message::TEXT_COMMAND_REQUEST => {
-                    read_command(id, data).map_or(Incoming::Message(id), Incoming::Command)
-                }
                 message::SUBSCRIBE_LOGS_REQUEST => {
                     match message::SubscribeLogsRequest::decode(data) {
                         Ok(request) => Incoming::Logs(match request.level {
@@ -516,7 +537,7 @@ impl<'a> Session<'a> {
                         Err(_) => Incoming::Message(id),
                     }
                 }
-                _ => Incoming::Message(id),
+                _ => read_command(id, data).map_or(Incoming::Message(id), Incoming::Command),
             });
         }
         let request = message::NoiseEncryptionSetKeyRequest::decode(data).ok()?;
@@ -656,24 +677,15 @@ impl<'a> Session<'a> {
         let json = self.wizard()?.as_bytes();
         let frame_len = zstd::raw_frame_len(json.len())?;
         // The response is the field `data`: its tag, the length as a varint, and the frame.
-        let mut prefix = [0x0a, 0, 0];
-        let prefix_len = if frame_len < 0x80 {
-            prefix[1] = u8::try_from(frame_len).ok()?;
-            2
-        } else {
-            prefix[1] = (frame_len & 0x7f) as u8 | 0x80;
-            prefix[2] = u8::try_from(frame_len >> 7)
-                .ok()
-                .filter(|&high| high < 0x80)?;
-            3
-        };
+        let mut prefix = Vec::<u8, 11>::from_slice(&[0x0a]).ok()?;
+        prefix.extend_from_slice(&varint(frame_len)).ok()?;
         self.write_message(
             message::DEVICE_WIZARD_RESPONSE,
-            prefix_len + frame_len,
+            prefix.len() + frame_len,
             |buf| {
-                buf[..prefix_len].copy_from_slice(&prefix[..prefix_len]);
+                buf[..prefix.len()].copy_from_slice(&prefix);
                 // The buffer has exactly the length of the frame.
-                let _ = zstd::write_raw_frame(json, &mut buf[prefix_len..]);
+                let _ = zstd::write_raw_frame(json, &mut buf[prefix.len()..]);
             },
         )
     }
@@ -751,22 +763,18 @@ impl<'a> Session<'a> {
                     ..Default::default()
                 },
             ),
-            Kind::Select { options } => {
-                let mut labels = [""; MAX_OPTIONS];
-                for (label, option) in labels.iter_mut().zip(&options) {
-                    *label = option;
-                }
-                self.send(
-                    message::LIST_ENTITIES_SELECT_RESPONSE,
-                    &message::ListEntitiesSelectResponse {
-                        key: entity.key,
-                        name: &entity.name,
-                        options: Repeated::from_slice(&labels[..options.len()]),
-                        entity_category,
-                        ..Default::default()
-                    },
-                )
-            }
+            Kind::Select => self.send_with_options(
+                message::LIST_ENTITIES_SELECT_RESPONSE,
+                &message::ListEntitiesSelectResponse {
+                    key: entity.key,
+                    name: &entity.name,
+                    entity_category,
+                    ..Default::default()
+                },
+                6,
+                entities,
+                next,
+            ),
             Kind::Text { max_length } => self.send(
                 message::LIST_ENTITIES_TEXT_RESPONSE,
                 &message::ListEntitiesTextResponse {
@@ -777,6 +785,145 @@ impl<'a> Session<'a> {
                     ..Default::default()
                 },
             ),
+            Kind::Button { device_class } => self.send(
+                message::LIST_ENTITIES_BUTTON_RESPONSE,
+                &message::ListEntitiesButtonResponse {
+                    key: entity.key,
+                    name: &entity.name,
+                    entity_category,
+                    device_class,
+                    ..Default::default()
+                },
+            ),
+            Kind::Switch { device_class } => self.send(
+                message::LIST_ENTITIES_SWITCH_RESPONSE,
+                &message::ListEntitiesSwitchResponse {
+                    key: entity.key,
+                    name: &entity.name,
+                    entity_category,
+                    device_class,
+                    ..Default::default()
+                },
+            ),
+            Kind::Number {
+                unit,
+                device_class,
+                min,
+                max,
+                step,
+            } => self.send(
+                message::LIST_ENTITIES_NUMBER_RESPONSE,
+                &message::ListEntitiesNumberResponse {
+                    key: entity.key,
+                    name: &entity.name,
+                    min_value: min,
+                    max_value: max,
+                    step,
+                    entity_category,
+                    unit_of_measurement: unit,
+                    device_class,
+                    ..Default::default()
+                },
+            ),
+            Kind::Light { brightness } => {
+                let mode = if brightness {
+                    ColorMode::Brightness
+                } else {
+                    ColorMode::OnOff
+                };
+                self.send(
+                    message::LIST_ENTITIES_LIGHT_RESPONSE,
+                    &message::ListEntitiesLightResponse {
+                        key: entity.key,
+                        name: &entity.name,
+                        supported_color_modes: Repeated::from_slice(&[EnumValue::Known(mode)]),
+                        entity_category,
+                        ..Default::default()
+                    },
+                )
+            }
+            Kind::Cover {
+                device_class,
+                position,
+                stop,
+            } => self.send(
+                message::LIST_ENTITIES_COVER_RESPONSE,
+                &message::ListEntitiesCoverResponse {
+                    key: entity.key,
+                    name: &entity.name,
+                    supports_position: position,
+                    device_class,
+                    entity_category,
+                    supports_stop: stop,
+                    ..Default::default()
+                },
+            ),
+            Kind::Fan { speeds } => self.send(
+                message::LIST_ENTITIES_FAN_RESPONSE,
+                &message::ListEntitiesFanResponse {
+                    key: entity.key,
+                    name: &entity.name,
+                    supports_speed: speeds > 0,
+                    supported_speed_count: i32::from(speeds),
+                    entity_category,
+                    ..Default::default()
+                },
+            ),
+            Kind::Lock { open } => self.send(
+                message::LIST_ENTITIES_LOCK_RESPONSE,
+                &message::ListEntitiesLockResponse {
+                    key: entity.key,
+                    name: &entity.name,
+                    entity_category,
+                    supports_open: open,
+                    ..Default::default()
+                },
+            ),
+            Kind::Event { device_class } => self.send_with_options(
+                message::LIST_ENTITIES_EVENT_RESPONSE,
+                &message::ListEntitiesEventResponse {
+                    key: entity.key,
+                    name: &entity.name,
+                    entity_category,
+                    device_class,
+                    ..Default::default()
+                },
+                9,
+                entities,
+                next,
+            ),
+            Kind::Climate {
+                modes,
+                min,
+                max,
+                step,
+                action,
+            } => {
+                let mut supported = [EnumValue::Known(ClimateMode::Off); 7];
+                for (to, &mode) in supported.iter_mut().zip(modes) {
+                    *to = EnumValue::Known(mode);
+                }
+                let mut feature_flags = CLIMATE_CURRENT_TEMPERATURE;
+                if action {
+                    feature_flags |= CLIMATE_ACTION;
+                }
+                self.send(
+                    message::LIST_ENTITIES_CLIMATE_RESPONSE,
+                    &message::ListEntitiesClimateResponse {
+                        key: entity.key,
+                        name: &entity.name,
+                        supported_modes: Repeated::from_slice(
+                            &supported[..modes.len().min(supported.len())],
+                        ),
+                        visual_min_temperature: min,
+                        visual_max_temperature: max,
+                        visual_target_temperature_step: step,
+                        entity_category,
+                        feature_flags,
+                        ..Default::default()
+                    },
+                )
+            }
         }
     }
 
@@ -789,25 +936,103 @@ impl<'a> Session<'a> {
             end,
         };
         let reading = entities.reading(next)?;
+        let key = reading.key;
         let (id, text) = match reading.value {
             Value::Sensor(value) => {
+                return self.send_number_state(message::SENSOR_STATE_RESPONSE, key, value);
+            }
+            Value::Number(value) => {
+                return self.send_number_state(message::NUMBER_STATE_RESPONSE, key, value);
+            }
+            Value::BinarySensor(value) => {
                 return self.send(
-                    message::SENSOR_STATE_RESPONSE,
-                    &message::SensorStateResponse {
-                        key: reading.key,
+                    message::BINARY_SENSOR_STATE_RESPONSE,
+                    &message::BinarySensorStateResponse {
+                        key,
                         state: value.unwrap_or_default(),
                         missing_state: value.is_none(),
                         ..Default::default()
                     },
                 );
             }
-            Value::BinarySensor(value) => {
+            Value::Switch(value) => {
                 return self.send(
-                    message::BINARY_SENSOR_STATE_RESPONSE,
-                    &message::BinarySensorStateResponse {
-                        key: reading.key,
+                    message::SWITCH_STATE_RESPONSE,
+                    &message::SwitchStateResponse {
+                        key,
                         state: value.unwrap_or_default(),
                         missing_state: value.is_none(),
+                        ..Default::default()
+                    },
+                );
+            }
+            Value::Light { on, brightness } => {
+                let mode = if brightness.is_some() {
+                    ColorMode::Brightness
+                } else {
+                    ColorMode::OnOff
+                };
+                return self.send(
+                    message::LIGHT_STATE_RESPONSE,
+                    &message::LightStateResponse {
+                        key,
+                        state: on,
+                        brightness: brightness.unwrap_or_default(),
+                        color_mode: EnumValue::Known(mode),
+                        ..Default::default()
+                    },
+                );
+            }
+            Value::Cover {
+                position,
+                operation,
+            } => {
+                return self.send(
+                    message::COVER_STATE_RESPONSE,
+                    &message::CoverStateResponse {
+                        key,
+                        position,
+                        current_operation: EnumValue::Known(operation),
+                        ..Default::default()
+                    },
+                );
+            }
+            Value::Fan { on, speed } => {
+                return self.send(
+                    message::FAN_STATE_RESPONSE,
+                    &message::FanStateResponse {
+                        key,
+                        state: on,
+                        speed_level: i32::from(speed),
+                        ..Default::default()
+                    },
+                );
+            }
+            Value::Lock(state) => {
+                return self.send(
+                    message::LOCK_STATE_RESPONSE,
+                    &message::LockStateResponse {
+                        key,
+                        state: EnumValue::Known(state),
+                        ..Default::default()
+                    },
+                );
+            }
+            Value::Climate {
+                mode,
+                target,
+                current,
+                action,
+            } => {
+                return self.send(
+                    message::CLIMATE_STATE_RESPONSE,
+                    &message::ClimateStateResponse {
+                        key,
+                        mode: EnumValue::Known(mode),
+                        // Clients show a temperature that is not a number as unknown.
+                        current_temperature: current.unwrap_or(f32::NAN),
+                        target_temperature: target,
+                        action: EnumValue::Known(action.unwrap_or_default()),
                         ..Default::default()
                     },
                 );
@@ -819,12 +1044,60 @@ impl<'a> Session<'a> {
         self.send(
             id,
             &message::TextStateResponse {
-                key: reading.key,
+                key,
                 state: text.as_deref().unwrap_or_default(),
                 missing_state: text.is_none(),
                 ..Default::default()
             },
         )
+    }
+
+    fn send_number_state(&mut self, id: u16, key: u32, value: Option<f32>) -> Option<usize> {
+        self.send(
+            id,
+            &message::SensorStateResponse {
+                key,
+                state: value.unwrap_or_default(),
+                missing_state: value.is_none(),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Sends `message` followed by the entity's options in the repeated string field `field`.
+    ///
+    /// They are not held anywhere: the application hands them out once to learn their length and
+    /// once to write them.
+    fn send_with_options<'m, M: Message<'m>>(
+        &mut self,
+        id: u16,
+        message: &M,
+        field: u8,
+        entities: &dyn Entities,
+        index: usize,
+    ) -> Option<usize> {
+        let tag = field << 3 | 2;
+        let mut options_len = 0;
+        entities.options(index, &mut |option| {
+            options_len += 1 + varint(option.len()).len() + option.len();
+        });
+        let len = message.encoded_len();
+        self.write_message(id, len + options_len, |buf| {
+            let (head, mut rest) = buf.split_at_mut(len);
+            let mut cursor = head;
+            // The buffer has exactly the encoded length.
+            let _ = message.encode(&mut cursor);
+            entities.options(index, &mut |option| {
+                for part in [&[tag][..], &varint(option.len()), option.as_bytes()] {
+                    if let Some((to, tail)) =
+                        core::mem::take(&mut rest).split_at_mut_checked(part.len())
+                    {
+                        to.copy_from_slice(part);
+                        rest = tail;
+                    }
+                }
+            });
+        })
     }
 
     fn write_server_hello(&mut self) -> Option<usize> {
@@ -931,22 +1204,107 @@ impl<'a> Session<'a> {
     }
 }
 
-/// The command in a select or text command request; `None` if it does not decode or its text is
-/// too long to be any option or text of the device.
+/// The command in a command request; `None` for another message, one that does not decode, and
+/// one whose text is too long to be any option or text of the device.
 fn read_command(id: u16, data: &[u8]) -> Option<Command> {
-    let request = message::TextCommandRequest::decode(data).ok()?;
-    let text = Text::try_from(request.state).ok()?;
-    Some(if id == message::SELECT_COMMAND_REQUEST {
-        Command::Select {
-            key: request.key,
-            option: text,
+    Some(match id {
+        message::SELECT_COMMAND_REQUEST => {
+            let request = message::TextCommandRequest::decode(data).ok()?;
+            Command::Select {
+                key: request.key,
+                option: Text::try_from(request.state).ok()?,
+            }
         }
-    } else {
-        Command::Text {
-            key: request.key,
-            text,
+        message::TEXT_COMMAND_REQUEST => {
+            let request = message::TextCommandRequest::decode(data).ok()?;
+            Command::Text {
+                key: request.key,
+                text: Text::try_from(request.state).ok()?,
+            }
         }
+        message::BUTTON_COMMAND_REQUEST => Command::Button {
+            key: message::ButtonCommandRequest::decode(data).ok()?.key,
+        },
+        message::SWITCH_COMMAND_REQUEST => {
+            let request = message::SwitchCommandRequest::decode(data).ok()?;
+            Command::Switch {
+                key: request.key,
+                on: request.state,
+            }
+        }
+        message::NUMBER_COMMAND_REQUEST => {
+            let request = message::NumberCommandRequest::decode(data).ok()?;
+            Command::Number {
+                key: request.key,
+                value: request.state,
+            }
+        }
+        message::LIGHT_COMMAND_REQUEST => {
+            let request = message::LightCommandRequest::decode(data).ok()?;
+            Command::Light {
+                key: request.key,
+                on: request.has_state.then_some(request.state),
+                brightness: request.has_brightness.then_some(request.brightness),
+            }
+        }
+        message::COVER_COMMAND_REQUEST => {
+            let request = message::CoverCommandRequest::decode(data).ok()?;
+            if request.stop {
+                Command::CoverStop { key: request.key }
+            } else {
+                Command::CoverPosition {
+                    key: request.key,
+                    position: request.has_position.then_some(request.position)?,
+                }
+            }
+        }
+        message::FAN_COMMAND_REQUEST => {
+            let request = message::FanCommandRequest::decode(data).ok()?;
+            let speed = request.has_speed_level.then_some(request.speed_level);
+            Command::Fan {
+                key: request.key,
+                on: request.has_state.then_some(request.state),
+                speed: speed.and_then(|speed| u8::try_from(speed).ok()),
+            }
+        }
+        message::LOCK_COMMAND_REQUEST => {
+            let request = message::LockCommandRequest::decode(data).ok()?;
+            let EnumValue::Known(action) = request.command else {
+                return None;
+            };
+            Command::Lock {
+                key: request.key,
+                action,
+            }
+        }
+        message::CLIMATE_COMMAND_REQUEST => {
+            let request = message::ClimateCommandRequest::decode(data).ok()?;
+            let mode = match request.mode {
+                EnumValue::Known(mode) if request.has_mode => Some(mode),
+                _ => None,
+            };
+            Command::Climate {
+                key: request.key,
+                mode,
+                target: request
+                    .has_target_temperature
+                    .then_some(request.target_temperature),
+            }
+        }
+        _ => return None,
     })
+}
+
+/// A protobuf varint.
+fn varint(mut value: usize) -> Vec<u8, 10> {
+    let mut bytes = Vec::new();
+    // Cannot overflow: a `usize` has at most 64 bits.
+    while value >= 0x80 {
+        let _ = bytes.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    let _ = bytes.push(value as u8);
+    bytes
 }
 
 impl Drop for Session<'_> {
@@ -966,18 +1324,20 @@ impl Drop for Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entity::{Entity, Options, Reading, StateClass};
+    use crate::entity::{
+        ClimateAction, CoverOperation, Entity, LockAction, LockState, Reading, StateClass,
+    };
 
     const IDENTITY: Identity = Identity {
-        name: "relay",
-        friendly_name: "Weather relay",
+        name: "node1",
+        friendly_name: "Demo device",
         mac: [0xaa, 0xbb, 0xcc, 0x01, 0x02, 0x03],
-        manufacturer: "M5Stack",
-        model: "Unit C6L",
+        manufacturer: "Example",
+        model: "Demo",
         version: "0.1.0",
         wizard: WIZARD,
     };
-    const WIZARD: &str = r#"{"version":1,"pages":[{"title":"Relay","description":"Hello"}]}"#;
+    const WIZARD: &str = r#"{"version":1,"pages":[{"title":"Demo","description":"Hello"}]}"#;
     const KEY: [u8; 32] = [7; 32];
 
     /// A set-key request as clients send it: the key is base64 text.
@@ -1025,22 +1385,52 @@ mod tests {
                                 },
                                 Category::Diagnostic,
                             ),
-                            Value::Select(_) => (
-                                Kind::Select {
-                                    options: Options::from_slice(&[
-                                        String::try_from("None").unwrap(),
-                                        String::try_from("A 000001").unwrap(),
-                                    ])
-                                    .unwrap(),
+                            Value::Select(_) => (Kind::Select, Category::Config),
+                            Value::Text(_) => (Kind::Text { max_length: 22 }, Category::Config),
+                            Value::Switch(_) => {
+                                (Kind::Switch { device_class: "" }, Category::Primary)
+                            }
+                            Value::Number(_) => (
+                                Kind::Number {
+                                    unit: "C",
+                                    device_class: "temperature",
+                                    min: -10.0,
+                                    max: 30.0,
+                                    step: 0.5,
                                 },
                                 Category::Config,
                             ),
-                            Value::Text(_) => (Kind::Text { max_length: 22 }, Category::Config),
+                            Value::Light { .. } => {
+                                (Kind::Light { brightness: true }, Category::Primary)
+                            }
+                            Value::Cover { .. } => (
+                                Kind::Cover {
+                                    device_class: "blind",
+                                    position: true,
+                                    stop: true,
+                                },
+                                Category::Primary,
+                            ),
+                            Value::Fan { .. } => (Kind::Fan { speeds: 3 }, Category::Primary),
+                            Value::Lock(_) => (Kind::Lock { open: true }, Category::Primary),
+                            Value::Climate { .. } => (
+                                Kind::Climate {
+                                    modes: &[ClimateMode::Off, ClimateMode::Heat],
+                                    min: 5.0,
+                                    max: 25.0,
+                                    step: 0.5,
+                                    action: true,
+                                },
+                                Category::Primary,
+                            ),
                         };
                         let entity = Entity {
                             key: 100 + index as u32,
                             name: String::try_from(
-                                ["First", "Second", "Third", "Fourth", "Fifth"][index],
+                                [
+                                    "First", "Second", "Third", "Fourth", "Fifth", "Sixth",
+                                    "Seventh",
+                                ][index],
                             )
                             .unwrap(),
                             category: if index == 1 {
@@ -1067,10 +1457,19 @@ mod tests {
         }
 
         fn reading(&self, index: usize) -> Option<Reading> {
-            self.entities.get(index).map(|(entity, value)| Reading {
+            let (entity, value) = self.entities.get(index)?;
+            (!matches!(entity.kind, Kind::Event { .. })).then(|| Reading {
                 key: entity.key,
                 value: value.clone(),
             })
+        }
+
+        fn options(&self, index: usize, option: &mut dyn FnMut(&str)) {
+            match self.entities.get(index).map(|(entity, _)| &entity.kind) {
+                Some(Kind::Select) => ["None", "Option 1"].into_iter().for_each(option),
+                Some(Kind::Event { .. }) => ["single", "double"].into_iter().for_each(option),
+                _ => {}
+            }
         }
 
         fn layout(&self) -> u32 {
@@ -1135,7 +1534,7 @@ mod tests {
         let (id, body) = plain_message(&frames[0]);
         assert_eq!((frames.len(), id), (1, message::HELLO_RESPONSE));
         let hello = message::HelloResponse::decode(&body).unwrap();
-        assert_eq!((hello.api_version_major, hello.name), (1, "relay"));
+        assert_eq!((hello.api_version_major, hello.name), (1, "node1"));
 
         feed(
             &mut session,
@@ -1145,7 +1544,7 @@ mod tests {
         let (_, body) = plain_message(&frames[0]);
         let info = message::DeviceInfoResponse::decode(&body).unwrap();
         assert_eq!(info.mac_address, "AA:BB:CC:01:02:03");
-        assert_eq!(info.friendly_name, "Weather relay");
+        assert_eq!(info.friendly_name, "Demo device");
         assert!(info.api_encryption_supported);
         assert!(info.api_encryption_provisionable);
 
@@ -1567,7 +1966,7 @@ mod tests {
         let frames = drain(session, &entities);
         assert_eq!(
             frames,
-            [[&[NOISE, 0, 20, 1][..], b"relay\0aabbcc010203\0"].concat()]
+            [[&[NOISE, 0, 20, 1][..], b"node1\0aabbcc010203\0"].concat()]
         );
 
         feed(session, &client.first_message());
@@ -1865,7 +2264,7 @@ mod tests {
             Value::Sensor(Some(21.5)),
             Value::TextSensor(Some(Text::try_from("2026-01-02T03:04:05+00:00").unwrap())),
             Value::Select(Some(Text::try_from("None").unwrap())),
-            Value::Text(Some(Text::try_from("Weather relay").unwrap())),
+            Value::Text(Some(Text::try_from("Demo device").unwrap())),
             Value::TextSensor(None),
         ])
     }
@@ -1902,7 +2301,7 @@ mod tests {
         );
         let select = message::ListEntitiesSelectResponse::decode(&listing[2].1).unwrap();
         let options: std::vec::Vec<&str> = select.options.iter().map(Result::unwrap).collect();
-        assert_eq!(options, ["None", "A 000001"]);
+        assert_eq!(options, ["None", "Option 1"]);
         assert_eq!(
             select.entity_category,
             EnumValue::Known(EntityCategory::Config)
@@ -1947,7 +2346,7 @@ mod tests {
             &[
                 client.frame(
                     message::SELECT_COMMAND_REQUEST,
-                    &command_body(102, "A 000001"),
+                    &command_body(102, "Option 1"),
                 ),
                 client.frame(message::TEXT_COMMAND_REQUEST, &command_body(103, "Garden")),
                 client.frame(message::PING_REQUEST, &[]),
@@ -1959,7 +2358,7 @@ mod tests {
             session.take_command(),
             Some(Command::Select {
                 key: 102,
-                option: Text::try_from("A 000001").unwrap()
+                option: Text::try_from("Option 1").unwrap()
             })
         );
         assert_eq!(session.take_command(), None);
@@ -2004,6 +2403,346 @@ mod tests {
         );
         assert!(drain(&mut session, &entities).is_empty());
         assert_eq!(session.take_command(), None);
+    }
+
+    /// A button followed by a sensor: the button has no state to report.
+    struct WithButton;
+
+    impl Entities for WithButton {
+        fn count(&self) -> usize {
+            2
+        }
+
+        fn entity(&self, index: usize) -> Option<Entity> {
+            let mut entity = Fake::new(&[Value::Sensor(None)]).entity(0)?;
+            if index == 0 {
+                entity.key = 7;
+                entity.kind = Kind::Button {
+                    device_class: "restart",
+                };
+            }
+            Some(entity)
+        }
+
+        fn reading(&self, index: usize) -> Option<Reading> {
+            (index == 1).then(|| Reading {
+                key: 100,
+                value: Value::Sensor(Some(1.0)),
+            })
+        }
+    }
+
+    #[test]
+    fn buttons_are_listed_and_pressed_but_have_no_state() {
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+
+        feed(
+            &mut session,
+            &client.frame(message::LIST_ENTITIES_REQUEST, &[]),
+        );
+        let listing = client.messages(&drain(&mut session, &WithButton));
+        assert_eq!(listing[0].0, message::LIST_ENTITIES_BUTTON_RESPONSE);
+        let button = message::ListEntitiesButtonResponse::decode(&listing[0].1).unwrap();
+        assert_eq!((button.key, button.device_class), (7, "restart"));
+
+        feed(
+            &mut session,
+            &client.frame(message::SUBSCRIBE_STATES_REQUEST, &[]),
+        );
+        let states = client.messages(&drain(&mut session, &WithButton));
+        let ids: std::vec::Vec<u16> = states.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, [message::SENSOR_STATE_RESPONSE]);
+
+        let press = [&[0x0d][..], &7u32.to_le_bytes()].concat();
+        feed(
+            &mut session,
+            &client.frame(message::BUTTON_COMMAND_REQUEST, &press),
+        );
+        assert!(drain(&mut session, &WithButton).is_empty());
+        assert_eq!(session.take_command(), Some(Command::Button { key: 7 }));
+    }
+
+    /// One entity of every further kind, with the keys 100 to 107; the last is an event.
+    fn devices() -> Fake {
+        let mut devices = Fake::new(&[
+            Value::Switch(Some(true)),
+            Value::Number(None),
+            Value::Light {
+                on: true,
+                brightness: Some(0.5),
+            },
+            Value::Cover {
+                position: 0.25,
+                operation: CoverOperation::Opening,
+            },
+            Value::Fan { on: true, speed: 2 },
+            Value::Lock(LockState::Locked),
+            Value::Climate {
+                mode: ClimateMode::Heat,
+                target: 21.0,
+                current: None,
+                action: Some(ClimateAction::Heating),
+            },
+        ]);
+        let mut event = devices.entities[0].clone();
+        event.0.key = 107;
+        event.0.kind = Kind::Event {
+            device_class: "doorbell",
+        };
+        devices.entities.push(event);
+        devices
+    }
+
+    #[test]
+    fn devices_are_listed_and_stated() {
+        let entities = devices();
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+
+        feed(
+            &mut session,
+            &client.frame(message::LIST_ENTITIES_REQUEST, &[]),
+        );
+        let listing = client.messages(&drain(&mut session, &entities));
+        let ids: std::vec::Vec<u16> = listing.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            [
+                message::LIST_ENTITIES_SWITCH_RESPONSE,
+                message::LIST_ENTITIES_NUMBER_RESPONSE,
+                message::LIST_ENTITIES_LIGHT_RESPONSE,
+                message::LIST_ENTITIES_COVER_RESPONSE,
+                message::LIST_ENTITIES_FAN_RESPONSE,
+                message::LIST_ENTITIES_LOCK_RESPONSE,
+                message::LIST_ENTITIES_CLIMATE_RESPONSE,
+                message::LIST_ENTITIES_EVENT_RESPONSE,
+                message::LIST_ENTITIES_DONE_RESPONSE,
+            ]
+        );
+        let number = message::ListEntitiesNumberResponse::decode(&listing[1].1).unwrap();
+        assert_eq!(
+            (number.min_value, number.max_value, number.step),
+            (-10.0, 30.0, 0.5)
+        );
+        let light = message::ListEntitiesLightResponse::decode(&listing[2].1).unwrap();
+        let modes: std::vec::Vec<_> = light
+            .supported_color_modes
+            .iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(modes, [EnumValue::Known(ColorMode::Brightness)]);
+        let climate = message::ListEntitiesClimateResponse::decode(&listing[6].1).unwrap();
+        let modes: std::vec::Vec<_> = climate.supported_modes.iter().map(Result::unwrap).collect();
+        assert_eq!(
+            modes,
+            [
+                EnumValue::Known(ClimateMode::Off),
+                EnumValue::Known(ClimateMode::Heat)
+            ]
+        );
+        assert_eq!(
+            climate.feature_flags,
+            CLIMATE_CURRENT_TEMPERATURE | CLIMATE_ACTION
+        );
+        let event = message::ListEntitiesEventResponse::decode(&listing[7].1).unwrap();
+        let types: std::vec::Vec<&str> = event.event_types.iter().map(Result::unwrap).collect();
+        assert_eq!((event.key, event.device_class), (107, "doorbell"));
+        assert_eq!(types, ["single", "double"]);
+
+        feed(
+            &mut session,
+            &client.frame(message::SUBSCRIBE_STATES_REQUEST, &[]),
+        );
+        let states = client.messages(&drain(&mut session, &entities));
+        let ids: std::vec::Vec<u16> = states.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            [
+                message::SWITCH_STATE_RESPONSE,
+                message::NUMBER_STATE_RESPONSE,
+                message::LIGHT_STATE_RESPONSE,
+                message::COVER_STATE_RESPONSE,
+                message::FAN_STATE_RESPONSE,
+                message::LOCK_STATE_RESPONSE,
+                message::CLIMATE_STATE_RESPONSE,
+            ]
+        );
+        let number = message::SensorStateResponse::decode(&states[1].1).unwrap();
+        assert!(number.missing_state);
+        let light = message::LightStateResponse::decode(&states[2].1).unwrap();
+        assert_eq!((light.state, light.brightness), (true, 0.5));
+        assert_eq!(light.color_mode, EnumValue::Known(ColorMode::Brightness));
+        let climate = message::ClimateStateResponse::decode(&states[6].1).unwrap();
+        assert!(climate.current_temperature.is_nan());
+        assert_eq!(climate.target_temperature, 21.0);
+    }
+
+    #[test]
+    fn commands_for_devices_are_decoded() {
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+
+        // The bodies as `aioesphomeapi` encodes them.
+        let cases: &[(u16, &[u8], Command)] = &[
+            (
+                message::SWITCH_COMMAND_REQUEST,
+                &[0x0d, 1, 0, 0, 0, 0x10, 1],
+                Command::Switch { key: 1, on: true },
+            ),
+            (
+                message::NUMBER_COMMAND_REQUEST,
+                &[0x0d, 2, 0, 0, 0, 0x15, 0, 0, 0xac, 0x41],
+                Command::Number {
+                    key: 2,
+                    value: 21.5,
+                },
+            ),
+            (
+                message::LIGHT_COMMAND_REQUEST,
+                &[
+                    0x0d, 3, 0, 0, 0, 0x10, 1, 0x18, 1, 0x20, 1, 0x2d, 0, 0, 0, 0x3f,
+                ],
+                Command::Light {
+                    key: 3,
+                    on: Some(true),
+                    brightness: Some(0.5),
+                },
+            ),
+            (
+                message::LIGHT_COMMAND_REQUEST,
+                &[0x0d, 3, 0, 0, 0, 0x10, 1],
+                Command::Light {
+                    key: 3,
+                    on: Some(false),
+                    brightness: None,
+                },
+            ),
+            (
+                message::COVER_COMMAND_REQUEST,
+                &[0x0d, 4, 0, 0, 0, 0x20, 1, 0x2d, 0, 0, 0x80, 0x3e],
+                Command::CoverPosition {
+                    key: 4,
+                    position: 0.25,
+                },
+            ),
+            (
+                message::COVER_COMMAND_REQUEST,
+                &[0x0d, 4, 0, 0, 0, 0x40, 1],
+                Command::CoverStop { key: 4 },
+            ),
+            (
+                message::FAN_COMMAND_REQUEST,
+                &[0x0d, 5, 0, 0, 0, 0x10, 1, 0x18, 1, 0x50, 1, 0x58, 2],
+                Command::Fan {
+                    key: 5,
+                    on: Some(true),
+                    speed: Some(2),
+                },
+            ),
+            (
+                message::LOCK_COMMAND_REQUEST,
+                &[0x0d, 6, 0, 0, 0, 0x10, 2],
+                Command::Lock {
+                    key: 6,
+                    action: LockAction::Open,
+                },
+            ),
+            (
+                message::LOCK_COMMAND_REQUEST,
+                &[0x0d, 6, 0, 0, 0],
+                Command::Lock {
+                    key: 6,
+                    action: LockAction::Unlock,
+                },
+            ),
+            (
+                message::CLIMATE_COMMAND_REQUEST,
+                &[
+                    0x0d, 7, 0, 0, 0, 0x10, 1, 0x18, 3, 0x20, 1, 0x2d, 0, 0, 0xac, 0x41,
+                ],
+                Command::Climate {
+                    key: 7,
+                    mode: Some(ClimateMode::Heat),
+                    target: Some(21.5),
+                },
+            ),
+        ];
+        for (id, body, command) in cases {
+            feed(&mut session, &client.frame(*id, body));
+            assert!(drain(&mut session, &entities()).is_empty());
+            assert_eq!(session.take_command().as_ref(), Some(command));
+        }
+    }
+
+    #[test]
+    fn events_go_to_subscribers() {
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+        assert!(session.event_frame(107, "single").is_none());
+
+        feed(
+            &mut session,
+            &client.frame(message::SUBSCRIBE_STATES_REQUEST, &[]),
+        );
+        client.messages(&drain(&mut session, &entities()));
+        let frame = session.event_frame(107, "single").unwrap().to_vec();
+        let (id, body) = client.message(&frame);
+        assert_eq!(id, message::EVENT_RESPONSE);
+        let event = message::EventResponse::decode(&body).unwrap();
+        assert_eq!((event.key, event.event_type), (107, "single"));
+    }
+
+    /// A select with this many options of 24 bytes and one long one.
+    struct ManyOptions(usize);
+
+    impl Entities for ManyOptions {
+        fn count(&self) -> usize {
+            1
+        }
+
+        fn entity(&self, _index: usize) -> Option<Entity> {
+            Fake::new(&[Value::Select(None)]).entity(0)
+        }
+
+        fn reading(&self, _index: usize) -> Option<Reading> {
+            None
+        }
+
+        fn options(&self, _index: usize, option: &mut dyn FnMut(&str)) {
+            option(&"x".repeat(200));
+            for index in 0..self.0 {
+                option(&std::format!("{index:024}"));
+            }
+        }
+    }
+
+    #[test]
+    fn options_are_limited_only_by_the_frame() {
+        let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+        let mut client = Client::new(&KEY);
+        connected(&mut client, &mut session);
+        feed(
+            &mut session,
+            &client.frame(message::LIST_ENTITIES_REQUEST, &[]),
+        );
+        let listing = client.messages(&drain(&mut session, &ManyOptions(25)));
+        let select = message::ListEntitiesSelectResponse::decode(&listing[0].1).unwrap();
+        let options: std::vec::Vec<&str> = select.options.iter().map(Result::unwrap).collect();
+        assert_eq!(options.len(), 26);
+        assert_eq!(options[0].len(), 200);
+        assert_eq!(options[25], std::format!("{:024}", 24));
+
+        feed(
+            &mut session,
+            &client.frame(message::LIST_ENTITIES_REQUEST, &[]),
+        );
+        assert!(drain(&mut session, &ManyOptions(100)).is_empty());
+        assert!(session.is_closed());
     }
 
     #[test]

@@ -46,8 +46,8 @@ impl SettingsHandle {
         self.0.api_key.try_get()
     }
 
-    /// The home sensor, once the settings are loaded; `None` while none has been chosen, which
-    /// leaves the factory default in force.
+    /// The home sensor, once the settings are loaded; `None` while none has been chosen, so the
+    /// first sensor heard is adopted.
     pub async fn home_sensor(&self) -> Option<HomeSensor> {
         self.ready().await;
         self.0.home_sensor.try_get()

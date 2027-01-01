@@ -124,8 +124,8 @@ impl SensorId {
     }
 }
 
-/// The sensor the front panel shows first. Choosing none is a choice too: it replaces the factory
-/// default.
+/// The sensor the front panel shows first. Choosing none is a choice too: without one, the first
+/// sensor heard is adopted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeSensor(pub Option<SensorId>);
 

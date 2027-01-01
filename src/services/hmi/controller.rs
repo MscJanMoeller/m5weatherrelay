@@ -1,23 +1,26 @@
 //! The front panel's controller. `Controller` turns button gestures and `Event`s from the rest of
 //! the firmware into page changes, status changes and `Command`s, and builds the `Screen`
-//! to draw. It does no I/O, so every flow is host-tested. The sensor values shown come from
-//! `Measurements`; `SystemStatus` is the state overlaid on the screen.
+//! to draw, dimmed or off after a while without anything happening. It does no I/O, so every
+//! flow is host-tested. The sensor values shown come from `Measurements`; `SystemStatus` is the
+//! state overlaid on the screen.
 
-use core::fmt::Write;
+use core::{fmt::Write, net::Ipv4Addr};
 use heapless::String;
 use rf_sensor::model::{Measurement, MeasurementKind, MeasurementValue};
 
 use super::{
-    button::{Button, ButtonEvent},
+    button::{Button, ButtonEvent, Hold},
     overlay::SystemStatus,
 };
 use crate::services::{
     improv::SetupStatus,
-    rf::{Freshness, Measurements},
-    settings::StorageStatus,
+    rf::{Device, Freshness, Measurements},
+    settings::{HOSTNAME_CAPACITY, StorageStatus},
 };
 
 const ROWS_PER_PAGE: usize = 5;
+const DIM_AFTER_MS: u64 = 60_000;
+const OFF_AFTER_MS: u64 = 600_000;
 
 const GROUPS: [&[MeasurementKind]; 4] = [
     &[MeasurementKind::Temperature, MeasurementKind::Humidity],
@@ -37,7 +40,9 @@ const GROUPS: [&[MeasurementKind]; 4] = [
         MeasurementKind::SupercapVoltage,
     ],
 ];
-const TITLES: [&str; 4] = ["CLIMATE", "WIND", "RAIN/SUN", "POWER"];
+const TITLES: [&str; GROUPS.len() + 1] = ["CLIMATE", "WIND", "RAIN/SUN", "POWER", "SIGNAL"];
+/// The group after the measurement groups: each sensor's signal strength.
+const SIGNAL_GROUP: usize = GROUPS.len();
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -47,6 +52,15 @@ enum Page {
         group: usize,
         subpage: usize,
     },
+    Network,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Power {
+    #[default]
+    On,
+    Dim,
+    Off,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +68,7 @@ pub struct Screen {
     pub lines: [String<10>; 6],
     pub home_temperature: Option<String<10>>,
     pub wifi_connected: bool,
+    pub power: Power,
 }
 
 impl Screen {
@@ -62,6 +77,7 @@ impl Screen {
             lines: core::array::from_fn(|_| String::new()),
             home_temperature: None,
             wifi_connected: false,
+            power: Power::On,
         }
     }
 }
@@ -93,11 +109,28 @@ pub struct Controller {
     page: Page,
     button: Button,
     status: SystemStatus,
+    address: Option<Ipv4Addr>,
+    hostname: String<HOSTNAME_CAPACITY>,
+    /// The last button press or status change, which keeps the display on.
+    active_at_ms: u64,
+    /// The current press turned the display back on.
+    wake_only: bool,
 }
 
 impl Controller {
+    /// A changed status turns the display back on; the Wi-Fi link does not.
     pub fn handle(&mut self, event: Event, now_ms: u64) {
+        let before = self.status;
         self.status.handle(event, now_ms);
+        if self.status != before && !matches!(event, Event::WifiConnected(_)) {
+            self.active_at_ms = now_ms;
+        }
+    }
+
+    /// What the network page shows.
+    pub fn set_network(&mut self, address: Option<Ipv4Addr>, hostname: &str) {
+        self.address = address;
+        self.hostname = String::try_from(hostname).unwrap_or_default();
     }
 
     /// Feeds the button level; the button is ignored while settings are erased.
@@ -110,7 +143,15 @@ impl Controller {
         if !self.status.accepts_button() {
             return None;
         }
-        match self.button.update(pressed, now_ms)? {
+        let event = self.button.update(pressed, now_ms);
+        if self.button.pressed() {
+            self.wake_only |= self.power(now_ms) == Power::Off;
+            self.active_at_ms = now_ms;
+        }
+        let wake_only = self.wake_only;
+        self.wake_only &= self.button.pressed();
+        match event? {
+            ButtonEvent::Short if wake_only => {}
             ButtonEvent::Short => self.next_page(measurements),
             ButtonEvent::Long => self.go_home(),
             ButtonEvent::Setup => return Some(Command::AuthorizeSetup),
@@ -125,9 +166,21 @@ impl Controller {
 
     pub fn screen(&self, measurements: &Measurements, now_ms: u64) -> Screen {
         let mut screen = self.sensor_screen(measurements, now_ms);
+        screen.power = self.power(now_ms);
+        if let Some(hold) = self.button.holding() {
+            render_hold(&mut screen, hold);
+        }
         self.status
             .render(&mut screen, self.button.reset_pending(), now_ms);
         screen
+    }
+
+    fn power(&self, now_ms: u64) -> Power {
+        match now_ms.saturating_sub(self.active_at_ms) {
+            idle if idle >= OFF_AFTER_MS => Power::Off,
+            idle if idle >= DIM_AFTER_MS => Power::Dim,
+            _ => Power::On,
+        }
     }
 
     fn go_home(&mut self) {
@@ -138,7 +191,10 @@ impl Controller {
         let first_group = match self.page {
             Page::Home => 0,
             Page::Group { group, subpage } => {
-                if (subpage + 1) * ROWS_PER_PAGE < row_count(measurements, group) {
+                if rows(measurements, group)
+                    .nth((subpage + 1) * ROWS_PER_PAGE)
+                    .is_some()
+                {
                     self.page = Page::Group {
                         group,
                         subpage: subpage + 1,
@@ -147,14 +203,11 @@ impl Controller {
                 }
                 group + 1
             }
+            Page::Network => return self.go_home(),
         };
-        for group in first_group..GROUPS.len() {
-            if row_count(measurements, group) > 0 {
-                self.page = Page::Group { group, subpage: 0 };
-                return;
-            }
-        }
-        self.go_home();
+        self.page = (first_group..TITLES.len())
+            .find(|&group| rows(measurements, group).next().is_some())
+            .map_or(Page::Network, |group| Page::Group { group, subpage: 0 });
     }
 
     fn sensor_screen(&self, measurements: &Measurements, now_ms: u64) -> Screen {
@@ -181,32 +234,46 @@ impl Controller {
                         true,
                     );
                 } else {
-                    screen.lines[2].push_str("SET HOME").expect("message fits");
+                    let (first, second) = if measurements.home_pending() {
+                        ("WAITING", "FOR SENSOR")
+                    } else {
+                        ("SET HOME", "")
+                    };
+                    screen.lines[2].push_str(first).expect("message fits");
+                    screen.lines[3].push_str(second).expect("message fits");
                 }
             }
             Page::Group { group, subpage } => {
                 screen.lines[0].push_str(TITLES[group]).expect("title fits");
-                let mut row = 0;
-                for device in measurements.devices() {
-                    if group == 0 && Some(device.id()) == measurements.home_sensor() {
-                        continue;
+                let rows = rows(measurements, group).skip(subpage * ROWS_PER_PAGE);
+                for (line, (device, kind)) in screen.lines[1..].iter_mut().zip(rows) {
+                    for byte in device.alias() {
+                        line.push(char::from(byte)).expect("alias fits");
                     }
-                    for &kind in GROUPS[group] {
-                        if !device.capabilities().contains(&kind) {
-                            continue;
+                    line.push(freshness_mark(measurements.freshness(device, now_ms)))
+                        .expect("freshness mark fits");
+                    let value = match kind {
+                        Some(kind) => {
+                            value_text(kind, measurements.value(device, kind, now_ms), true)
                         }
-                        if row >= subpage * ROWS_PER_PAGE && row < (subpage + 1) * ROWS_PER_PAGE {
-                            let mark = freshness_mark(measurements.freshness(device, now_ms));
-                            let value = measurements.value(device, kind, now_ms);
-                            let alias = device.alias();
-                            let line = &mut screen.lines[row - subpage * ROWS_PER_PAGE + 1];
-                            line.push(char::from(alias[0])).expect("alias fits");
-                            line.push(char::from(alias[1])).expect("alias fits");
-                            line.push(mark).expect("freshness mark fits");
-                            line.push_str(&value_text(kind, value, true))
-                                .expect("formatted measurement fits");
-                        }
-                        row += 1;
+                        None => signal_text(measurements.signal_dbm(device, now_ms)),
+                    };
+                    line.push_str(&value).expect("formatted value fits");
+                }
+            }
+            Page::Network => {
+                let _ = screen.lines[0].push_str("NETWORK");
+                if let Some(address) = self.address {
+                    let [a, b, c, d] = address.octets();
+                    write!(screen.lines[1], "{a}.{b}.").expect("address fits");
+                    write!(screen.lines[2], "{c}.{d}").expect("address fits");
+                } else {
+                    screen.lines[1].push_str("NO WIFI").expect("message fits");
+                }
+                // Host names are ASCII and wrap over the remaining lines.
+                for (line, byte) in self.hostname.bytes().enumerate() {
+                    if let Some(line) = screen.lines.get_mut(3 + line / 10) {
+                        line.push(char::from(byte)).expect("host name fits");
                     }
                 }
             }
@@ -215,18 +282,53 @@ impl Controller {
     }
 }
 
-fn row_count(measurements: &Measurements, group: usize) -> usize {
+fn render_hold(screen: &mut Screen, hold: Hold) {
+    let (target, detail) = match hold {
+        Hold::Setup => ("FOR WIFI", "SETUP"),
+        Hold::Reset => ("FOR RESET", ""),
+    };
+    screen.home_temperature = None;
+    screen.lines[1..].iter_mut().for_each(String::clear);
+    for (line, text) in screen.lines[2..]
+        .iter_mut()
+        .zip(["KEEP HOLD", target, detail])
+    {
+        line.push_str(text).expect("hint fits");
+    }
+}
+
+/// The rows of a group page: each sensor's measurements of the group, without the home
+/// sensor's climate, which the home page shows. The signal group has one row per sensor.
+fn rows(
+    measurements: &Measurements,
+    group: usize,
+) -> impl Iterator<Item = (&Device, Option<MeasurementKind>)> {
+    let home = measurements.home_sensor();
     measurements
         .devices()
         .iter()
-        .filter(|device| group != 0 || Some(device.id()) != measurements.home_sensor())
-        .map(|device| {
-            GROUPS[group]
+        .filter(move |device| group != 0 || Some(device.id()) != home)
+        .flat_map(move |device| {
+            GROUPS
+                .get(group)
+                .copied()
+                .unwrap_or_default()
                 .iter()
-                .filter(|kind| device.capabilities().contains(kind))
-                .count()
+                .filter(move |kind| device.capabilities().contains(kind))
+                .map(|&kind| Some(kind))
+                .chain((group == SIGNAL_GROUP).then_some(None))
+                .map(move |kind| (device, kind))
         })
-        .sum()
+}
+
+fn signal_text(dbm: Option<i16>) -> String<10> {
+    let mut result = String::new();
+    match dbm {
+        Some(dbm) => write!(result, "{}dBm", dbm.clamp(-999, 999)),
+        None => result.write_str("--dBm"),
+    }
+    .expect("signal fits");
+    result
 }
 
 fn freshness_mark(freshness: Freshness) -> char {
@@ -294,6 +396,9 @@ mod tests {
     #[test]
     fn home_requires_the_configured_sensor_and_never_uses_another() {
         let controller = Controller::default();
+        let waiting = controller.screen(&Measurements::adopting_home(), 0);
+        assert_eq!(waiting.lines[2], "WAITING");
+        assert_eq!(waiting.lines[3], "FOR SENSOR");
         let mut measurements = Measurements::new(None);
         measurements
             .update(&sample(2), &ALL_KINDS, None, 0)
@@ -328,6 +433,7 @@ mod tests {
         measurements
             .update(&sample(2), &ALL_KINDS, timeout_ms(1000), 0)
             .unwrap();
+        measurements.set_signal_dbm(id(2), -51);
         let mut controller = Controller::default();
         controller.next_page(&measurements);
         let climate = controller.screen(&measurements, 0);
@@ -354,6 +460,11 @@ mod tests {
         let power = controller.screen(&measurements, 0);
         assert_eq!(power.lines[1], "01 B1.32V");
         assert_eq!(power.lines[2], "01 S4.85V");
+        controller.next_page(&measurements);
+        let signal = controller.screen(&measurements, 0);
+        assert_eq!(lines(&signal)[..3], ["SIGNAL", "01 --dBm", "02 -51dBm"]);
+        controller.next_page(&measurements);
+        assert_eq!(controller.screen(&measurements, 0).lines[0], "NETWORK");
         controller.next_page(&measurements);
         assert_eq!(controller.screen(&measurements, 0).lines[0], "HOME 01 ");
     }
@@ -526,6 +637,71 @@ mod tests {
         assert_eq!(power.lines[1], "01 B2.20V");
         assert_eq!(power.lines[2], "01 S2.10V");
         controller.next_page(&measurements);
+        assert_eq!(controller.screen(&measurements, 100).lines[0], "SIGNAL");
+        controller.next_page(&measurements);
+        assert_eq!(controller.screen(&measurements, 100).lines[0], "NETWORK");
+        controller.next_page(&measurements);
         assert_eq!(controller.screen(&measurements, 100).lines[0], "HOME 01 ");
+    }
+
+    #[test]
+    fn the_network_page_shows_the_address_and_wraps_the_host_name() {
+        let measurements = Measurements::new(None);
+        let mut controller = Controller::default();
+        controller.next_page(&measurements);
+        controller.set_network(Some(Ipv4Addr::new(192, 168, 178, 59)), "m5weatherrelay");
+        assert_eq!(
+            lines(&controller.screen(&measurements, 0)),
+            ["NETWORK", "192.168.", "178.59", "m5weatherr", "elay", ""]
+        );
+        controller.set_network(None, "");
+        assert_eq!(controller.screen(&measurements, 0).lines[1], "NO WIFI");
+    }
+
+    #[test]
+    fn a_held_button_announces_what_it_will_do() {
+        let measurements = Measurements::new(None);
+        let mut controller = Controller::default();
+        drive(&mut controller, &measurements, true, 0, 700);
+        assert_eq!(controller.screen(&measurements, 700).lines[2], "SET HOME");
+        drive(&mut controller, &measurements, true, 710, 1_000);
+        let screen = controller.screen(&measurements, 1_000);
+        assert_eq!(lines(&screen)[2..5], ["KEEP HOLD", "FOR WIFI", "SETUP"]);
+        drive(&mut controller, &measurements, true, 1_010, 4_000);
+        let screen = controller.screen(&measurements, 4_000);
+        assert_eq!(lines(&screen)[2..5], ["KEEP HOLD", "FOR RESET", ""]);
+        drive(&mut controller, &measurements, false, 4_010, 4_100);
+        assert_eq!(controller.screen(&measurements, 4_100).lines[2], "SET HOME");
+    }
+
+    #[test]
+    fn the_idle_display_turns_off_and_the_waking_press_does_nothing_else() {
+        let mut measurements = Measurements::new(Some(id(1)));
+        measurements
+            .update(&sample(1), &ALL_KINDS, None, 0)
+            .unwrap();
+        let mut controller = Controller::default();
+        assert_eq!(controller.screen(&measurements, 59_999).power, Power::On);
+        assert_eq!(controller.screen(&measurements, 60_000).power, Power::Dim);
+        // Neither an unchanged status nor the Wi-Fi link keeps the display on.
+        controller.handle(Event::Setup(SetupStatus::Idle), 300_000);
+        controller.handle(Event::WifiConnected(true), 300_000);
+        assert_eq!(controller.screen(&measurements, 600_000).power, Power::Off);
+
+        drive(&mut controller, &measurements, true, 700_000, 700_100);
+        drive(&mut controller, &measurements, false, 700_110, 700_200);
+        let woken = controller.screen(&measurements, 700_200);
+        assert_eq!(woken.power, Power::On);
+        assert_eq!(woken.lines[0], "HOME 01?");
+        drive(&mut controller, &measurements, true, 700_300, 700_400);
+        drive(&mut controller, &measurements, false, 700_410, 700_500);
+        assert_eq!(controller.screen(&measurements, 700_500).lines[0], "WIND");
+
+        controller.handle(Event::Identify, 2_000_000);
+        assert_eq!(controller.screen(&measurements, 2_000_000).power, Power::On);
+    }
+
+    fn lines(screen: &Screen) -> [&str; 6] {
+        core::array::from_fn(|line| screen.lines[line].as_str())
     }
 }

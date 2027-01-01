@@ -59,8 +59,9 @@ only read it.
 - A missing value is unavailable, never carried over. Values expire after the
   timeout of the sensor model.
 - Aliases are assigned in discovery order and are not persisted.
-- The home sensor is stored as `(vendor, model, ID)` or as an explicit *None*. If
-  never chosen, `main` supplies the default.
+- The home sensor is stored as `(vendor, model, ID)` or as an explicit *None*.
+  Until one is chosen, the first sensor heard after a start is adopted in RAM
+  only, so a wrong one never sticks. Home Assistant sees only a chosen one.
 
 ## Home Assistant
 
@@ -156,6 +157,8 @@ and commands out.
 - Home shows one chosen sensor and never substitutes another.
 - Rows follow the declared capabilities, not the current values, so screens do not
   jump.
+- The screens are static, so the display dims and turns off when idle to avoid
+  burn-in. Button presses and new messages wake it, the Wi-Fi link does not.
 - No Home Assistant symbol: an API client cannot be identified reliably as Home
   Assistant.
 
@@ -180,17 +183,7 @@ The radio listens on one profile at a time.
 Build and maintenance
 
 1. No CI (tests, clippy, fmt, firmware build, license check).
-2. The default home sensor ID and the serial port `COM3` are specific to one setup.
-
-Usability
-
-3. Blank or dim the OLED when idle, wake it with the button. It shows static
-   content around the clock and can burn in.
-4. Report the signal strength of each sensor, to help place the relay.
-5. Use the first received sensor as home sensor until one is chosen.
-6. Show on the display what releasing or holding the button will do.
-7. Show IP address and host name on a status screen.
-8. Offer a restart button in Home Assistant.
+2. The serial port `COM3` is specific to one setup.
 
 Not validated or not implemented
 

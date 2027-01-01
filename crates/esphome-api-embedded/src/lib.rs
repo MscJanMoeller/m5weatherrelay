@@ -10,7 +10,8 @@ pub mod session;
 mod zstd;
 
 pub use entity::{
-    Category, Command, Entities, Entity, Kind, Options, Reading, StateClass, Text, Value,
+    Category, ClimateAction, ClimateMode, Command, CoverOperation, Entities, Entity, Kind,
+    LockAction, LockState, Reading, StateClass, Text, Value,
 };
 pub use message::LogLevel;
 pub use session::{Identity, MAX_LOG_LEN, MAX_WIZARD_LEN, Session};

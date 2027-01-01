@@ -1,5 +1,6 @@
 //! The Embassy task of the HMI service.
 
+use embassy_net::Stack;
 use esp_hal::gpio::Output;
 
 use super::{resources::Resources, service::Service};
@@ -31,6 +32,8 @@ pub struct Peers {
     pub wifi: WifiHandle,
     pub improv: ImprovHandle,
     pub esphome: EsphomeHandle,
+    /// Read for the network page.
+    pub stack: Stack<'static>,
 }
 
 #[embassy_executor::task]

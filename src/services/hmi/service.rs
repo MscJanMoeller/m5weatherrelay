@@ -1,6 +1,7 @@
 //! Owns the OLED: feeds the button and the other services' state into the `Controller`,
-//! draws the screen when it changes and carries out the commands the controller returns. A
-//! failing button or panel is retried; the rest of the relay keeps running.
+//! draws the screen when it changes (which includes dimming and turning it off) and carries
+//! out the commands the controller returns. A failing button or panel is retried; the rest of
+//! the relay keeps running.
 
 use display_interface::DisplayError;
 use display_interface_spi::SPIInterface;
@@ -113,6 +114,7 @@ impl Service {
             wifi,
             improv,
             esphome,
+            stack,
         } = self.peers;
         let mut controller = Controller::default();
         let mut storage = settings.storage_status_changes();
@@ -144,6 +146,13 @@ impl Service {
             if let Some(latest) = feed.try_changed() {
                 measurements = latest;
             }
+            controller.set_network(
+                stack.config_v4().map(|config| config.address.address()),
+                settings
+                    .try_device_names()
+                    .as_ref()
+                    .map_or("", |names| names.hostname()),
+            );
             // A failed read is skipped, so it does not look like a released button.
             let command = button
                 .check(button_pressed(&mut self.io_expander))

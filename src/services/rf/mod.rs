@@ -2,7 +2,7 @@
 //!
 //! The public API is what this module re-exports: the `RfHandle` and its
 //! `MeasurementsReceiver`, the `Measurements` it publishes (with `Device` and `Freshness`),
-//! and the `Resources`, `Config`, `Hardware` and `task` that `main` wires up.
+//! and the `Resources`, `Hardware` and `task` that `main` wires up.
 //!
 //! `sensors` is the registry of enabled sensors, `measurements` is what they report and
 //! `health` decides when the radio is restarted; all are target independent. `service` runs the
@@ -23,14 +23,14 @@ mod service;
 #[cfg(target_arch = "riscv32")]
 mod task;
 
-pub use measurements::{Device, Freshness, Measurements, Reception};
+pub use measurements::{DEVICE_CAPACITY, Device, Freshness, Measurements, Reception};
 pub use sensors::{resolve_sensor, sensor_identity};
 
 #[cfg(target_arch = "riscv32")]
 pub use {
     handle::{MeasurementsReceiver, RfHandle},
     resources::Resources,
-    task::{Config, Hardware, task},
+    task::{Hardware, task},
 };
 
 /// The Unit C6L's radio is clocked by a 3 V TCXO and has no DC-DC inductor.

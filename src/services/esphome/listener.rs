@@ -228,7 +228,6 @@ async fn send_pending(
 /// stores it and the services concerned follow; the client sees the outcome in the states.
 async fn apply(service: Context, entities: &RelayEntities<'_>, command: &Command) {
     match entities.interpret(command) {
-        Ok(Change::HomeSensor(sensor)) if sensor == entities.measurements.home_sensor() => {}
         Ok(Change::HomeSensor(sensor)) => {
             let chosen = match sensor {
                 None => Some(HomeSensor(None)),
@@ -238,6 +237,10 @@ async fn apply(service: Context, entities: &RelayEntities<'_>, command: &Command
                 log_warn!("API: the home sensor cannot be stored");
                 return;
             };
+            // Compared with the stored choice, as an adopted home sensor is not stored yet.
+            if service.settings.home_sensor().await.as_ref() == Some(&chosen) {
+                return;
+            }
             match service.settings.set_home_sensor(chosen).await {
                 Ok(()) => log!("API: the home sensor was changed by the client"),
                 Err(error) => log_warn!("API: the home sensor was not stored: {:?}", error),
@@ -248,6 +251,10 @@ async fn apply(service: Context, entities: &RelayEntities<'_>, command: &Command
             Ok(()) => log!("API: the names were changed by the client"),
             Err(error) => log_warn!("API: the names were not stored: {:?}", error),
         },
+        Ok(Change::Restart) => {
+            log!("API: the client restarts the relay");
+            esp_hal::system::software_reset();
+        }
         Err(refusal) => log_warn!("API: a command was refused: {:?}", refusal),
     }
 }

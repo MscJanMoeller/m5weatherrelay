@@ -1,5 +1,5 @@
-//! Serves a few made-up sensors on a TCP port so that real ESPHome clients can be tried against
-//! the session, e.g. `aioesphomeapi` or Home Assistant.
+//! Serves a made-up device with one entity of each kind on a TCP port, so that real ESPHome
+//! clients can be tried against the session, e.g. `aioesphomeapi` or Home Assistant.
 //!
 //! `cargo run -p esphome-api-embedded --example serve --target <host triple> -- [port] [key-hex]`
 //!
@@ -14,45 +14,112 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use esphome_api_embedded::{
-    Category, Command, Entities, Entity, Identity, Kind, LogLevel, Options, Reading, Session,
-    StateClass, Text, Value,
+    Category, ClimateAction, ClimateMode, Command, CoverOperation, Entities, Entity, Identity,
+    Kind, LockAction, LockState, LogLevel, Reading, Session, StateClass, Text, Value,
 };
 
 const IDENTITY: Identity = Identity {
-    name: "weather-relay",
-    friendly_name: "Weather relay",
-    mac: [0x24, 0x58, 0x7c, 0x01, 0x02, 0x03],
-    manufacturer: "M5Stack",
-    model: "Unit C6L",
-    version: "0.1.0",
-    wizard: r#"{"version":1,"pages":[{"title":"Weather relay","description":"Demo wizard of the example server."}]}"#,
+    name: "demo",
+    friendly_name: "Demo device",
+    mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+    manufacturer: "Example",
+    model: "Demo",
+    version: env!("CARGO_PKG_VERSION"),
+    wizard: r#"{"version":1,"pages":[{"title":"Demo device","description":"Demo wizard of the example server."}]}"#,
 };
 
-const HOME_OPTIONS: [&str; 2] = ["None", "WS90 1a2b3c"];
+const MODES: [&str; 2] = ["Off", "Auto"];
+const PRESSES: [&str; 2] = ["single", "double"];
+const THERMOSTAT_MODES: &[ClimateMode] = &[ClimateMode::Off, ClimateMode::Heat, ClimateMode::Cool];
+const LABEL_LENGTH: u32 = 20;
+/// The key of the event entity; a key is 1000 plus the entity's index.
+const DOORBELL: u32 = 1013;
+
+/// What clients can change.
+struct State {
+    mode: Text,
+    label: Text,
+    output: bool,
+    setpoint: f32,
+    lamp: (bool, f32),
+    blind: f32,
+    fan: (bool, u8),
+    lock: LockState,
+    thermostat: (ClimateMode, f32),
+}
 
 struct Demo {
     started: Instant,
-    home: Mutex<Text>,
-    name: Mutex<Text>,
+    state: Mutex<State>,
 }
 
 impl Demo {
     fn new() -> Self {
         Self {
             started: Instant::now(),
-            home: Mutex::new(Text::try_from(HOME_OPTIONS[0]).unwrap()),
-            name: Mutex::new(Text::try_from("Weather relay").unwrap()),
+            state: Mutex::new(State {
+                mode: Text::try_from(MODES[0]).unwrap(),
+                label: Text::try_from("Hello").unwrap(),
+                output: false,
+                setpoint: 50.0,
+                lamp: (false, 1.0),
+                blind: 0.0,
+                fan: (false, 1),
+                lock: LockState::Locked,
+                thermostat: (ClimateMode::Off, 20.0),
+            }),
         }
     }
 
     /// Applies a client's wish, if it is valid.
     fn apply(&self, command: Command) {
+        let mut state = self.state.lock().unwrap();
         match command {
-            Command::Select { key: 1005, option } if HOME_OPTIONS.contains(&option.as_str()) => {
-                *self.home.lock().unwrap() = option;
+            Command::Select { key: 1004, option } if MODES.contains(&option.as_str()) => {
+                state.mode = option;
             }
-            Command::Text { key: 1006, text } if !text.is_empty() && text.len() <= 22 => {
-                *self.name.lock().unwrap() = text;
+            Command::Text { key: 1005, text } if text.len() <= LABEL_LENGTH as usize => {
+                state.label = text;
+            }
+            Command::Button { key: 1006 } => println!("restart pressed"),
+            Command::Switch { key: 1007, on } => state.output = on,
+            Command::Number { key: 1008, value } if (0.0..=100.0).contains(&value) => {
+                state.setpoint = value;
+            }
+            Command::Light {
+                key: 1009,
+                on,
+                brightness,
+            } => {
+                let (was_on, was) = state.lamp;
+                state.lamp = (on.unwrap_or(was_on), brightness.unwrap_or(was));
+            }
+            Command::CoverPosition {
+                key: 1010,
+                position,
+            } => state.blind = position.clamp(0.0, 1.0),
+            Command::CoverStop { key: 1010 } => println!("blind stopped"),
+            Command::Fan {
+                key: 1011,
+                on,
+                speed,
+            } => {
+                let (was_on, was) = state.fan;
+                state.fan = (on.unwrap_or(was_on), speed.unwrap_or(was).min(3));
+            }
+            Command::Lock { key: 1012, action } => {
+                state.lock = match action {
+                    LockAction::Lock => LockState::Locked,
+                    LockAction::Unlock | LockAction::Open => LockState::Unlocked,
+                };
+            }
+            Command::Climate {
+                key: 1014,
+                mode,
+                target,
+            } if mode.is_none_or(|mode| THERMOSTAT_MODES.contains(&mode)) => {
+                let (was_mode, was) = state.thermostat;
+                state.thermostat = (mode.unwrap_or(was_mode), target.unwrap_or(was));
             }
             other => println!("refused {other:?}"),
         }
@@ -61,13 +128,13 @@ impl Demo {
 
 impl Entities for Demo {
     fn count(&self) -> usize {
-        7
+        15
     }
 
     fn entity(&self, index: usize) -> Option<Entity> {
         let (name, category, kind) = match index {
             0 => (
-                "WS90 1a2b3c Temperature",
+                "Temperature",
                 Category::Primary,
                 Kind::Sensor {
                     unit: "°C",
@@ -76,18 +143,9 @@ impl Entities for Demo {
                     state_class: StateClass::Measurement,
                 },
             ),
+            // Never has a value, so a client shows it as unknown.
             1 => (
-                "WS90 1a2b3c Wind direction",
-                Category::Primary,
-                Kind::Sensor {
-                    unit: "°",
-                    accuracy_decimals: 0,
-                    device_class: "wind_direction",
-                    state_class: StateClass::MeasurementAngle,
-                },
-            ),
-            2 => (
-                "WS90 1a2b3c Battery",
+                "Supply voltage",
                 Category::Diagnostic,
                 Kind::Sensor {
                     unit: "V",
@@ -96,34 +154,82 @@ impl Entities for Demo {
                     state_class: StateClass::Measurement,
                 },
             ),
-            3 => (
-                "WS90 1a2b3c Raining",
+            2 => (
+                "Motion",
                 Category::Primary,
                 Kind::BinarySensor {
-                    device_class: "moisture",
+                    device_class: "motion",
                 },
             ),
-            4 => (
-                "WS90 1a2b3c Last seen",
+            3 => (
+                "Last update",
                 Category::Diagnostic,
                 Kind::TextSensor {
                     device_class: "timestamp",
                 },
             ),
+            4 => ("Mode", Category::Config, Kind::Select),
             5 => (
-                "Home sensor",
+                "Label",
                 Category::Config,
-                Kind::Select {
-                    options: HOME_OPTIONS
-                        .iter()
-                        .map(|option| (*option).try_into().unwrap())
-                        .collect::<Options>(),
+                Kind::Text {
+                    max_length: LABEL_LENGTH,
                 },
             ),
             6 => (
-                "Device name",
+                "Restart",
                 Category::Config,
-                Kind::Text { max_length: 22 },
+                Kind::Button {
+                    device_class: "restart",
+                },
+            ),
+            7 => (
+                "Output",
+                Category::Primary,
+                Kind::Switch {
+                    device_class: "outlet",
+                },
+            ),
+            8 => (
+                "Setpoint",
+                Category::Config,
+                Kind::Number {
+                    unit: "%",
+                    device_class: "",
+                    min: 0.0,
+                    max: 100.0,
+                    step: 1.0,
+                },
+            ),
+            9 => ("Lamp", Category::Primary, Kind::Light { brightness: true }),
+            10 => (
+                "Blind",
+                Category::Primary,
+                Kind::Cover {
+                    device_class: "blind",
+                    position: true,
+                    stop: true,
+                },
+            ),
+            11 => ("Fan", Category::Primary, Kind::Fan { speeds: 3 }),
+            12 => ("Door", Category::Primary, Kind::Lock { open: true }),
+            13 => (
+                "Doorbell",
+                Category::Primary,
+                Kind::Event {
+                    device_class: "doorbell",
+                },
+            ),
+            14 => (
+                "Thermostat",
+                Category::Primary,
+                Kind::Climate {
+                    modes: THERMOSTAT_MODES,
+                    min: 5.0,
+                    max: 30.0,
+                    step: 0.5,
+                    action: true,
+                },
             ),
             _ => return None,
         };
@@ -137,25 +243,63 @@ impl Entities for Demo {
 
     fn reading(&self, index: usize) -> Option<Reading> {
         let seconds = self.started.elapsed().as_secs_f32();
+        let state = self.state.lock().unwrap();
         let value = match index {
             0 => Value::Sensor(Some(20.0 + seconds)),
-            1 => Value::Sensor(Some((seconds * 10.0) % 360.0)),
-            2 => Value::Sensor(None),
-            3 => Value::BinarySensor(Some((seconds as u32).is_multiple_of(2))),
-            4 => Value::TextSensor(Some(
+            1 => Value::Sensor(None),
+            2 => Value::BinarySensor(Some((seconds as u32).is_multiple_of(2))),
+            3 => Value::TextSensor(Some(
                 format!("2026-01-01T00:00:{:02}+00:00", seconds as u32 % 60)
                     .as_str()
                     .try_into()
                     .ok()?,
             )),
-            5 => Value::Select(Some(self.home.lock().unwrap().clone())),
-            6 => Value::Text(Some(self.name.lock().unwrap().clone())),
+            4 => Value::Select(Some(state.mode.clone())),
+            5 => Value::Text(Some(state.label.clone())),
+            7 => Value::Switch(Some(state.output)),
+            8 => Value::Number(Some(state.setpoint)),
+            9 => Value::Light {
+                on: state.lamp.0,
+                brightness: Some(state.lamp.1),
+            },
+            10 => Value::Cover {
+                position: state.blind,
+                operation: CoverOperation::Idle,
+            },
+            11 => Value::Fan {
+                on: state.fan.0,
+                speed: state.fan.1,
+            },
+            12 => Value::Lock(state.lock),
+            14 => {
+                let (mode, target) = state.thermostat;
+                let current = 20.0;
+                Value::Climate {
+                    mode,
+                    target,
+                    current: Some(current),
+                    action: Some(match mode {
+                        ClimateMode::Heat if current < target => ClimateAction::Heating,
+                        ClimateMode::Cool if current > target => ClimateAction::Cooling,
+                        ClimateMode::Off => ClimateAction::Off,
+                        _ => ClimateAction::Idle,
+                    }),
+                }
+            }
             _ => return None,
         };
         Some(Reading {
             key: 1000 + index as u32,
             value,
         })
+    }
+
+    fn options(&self, index: usize, option: &mut dyn FnMut(&str)) {
+        match index {
+            4 => MODES.into_iter().for_each(option),
+            13 => PRESSES.into_iter().for_each(option),
+            _ => {}
+        }
     }
 }
 
@@ -246,6 +390,9 @@ fn serve(mut stream: TcpStream, shared: &Mutex<Shared>, entities: &Demo) -> std:
                     session.request_ping();
                 }
                 session.request_states();
+                if let Some(frame) = session.event_frame(DOORBELL, PRESSES[0]) {
+                    stream.write_all(frame)?;
+                }
                 for (level, line) in [
                     (LogLevel::Warn, "demo warning"),
                     (LogLevel::Info, "demo info"),

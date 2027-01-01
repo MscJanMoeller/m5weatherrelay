@@ -14,8 +14,8 @@ pub struct Resources {
     pub(super) requests: Call<Request, Result<(), UpdateError>>,
     pub(super) ready: Ready,
     pub(super) device_names: Watch<Raw, DeviceNames, 1>,
-    /// Holds a value only once a home sensor has been chosen; until then the factory default
-    /// applies.
+    /// Holds a value only once a home sensor has been chosen; until then the first sensor heard
+    /// is adopted.
     pub(super) home_sensor: Watch<Raw, HomeSensor, 1>,
     /// Holds a value only once a key has been provisioned.
     pub(super) api_key: Watch<Raw, ApiKey, 1>,

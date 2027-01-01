@@ -24,7 +24,7 @@ impl ResetStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SystemStatus {
     reset: ResetStatus,
     setup: SetupStatus,

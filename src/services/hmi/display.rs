@@ -11,10 +11,13 @@ use embedded_graphics::{
     text::{Baseline, Text},
 };
 use ssd1306::{
-    Ssd1306Async, mode::BufferedGraphicsModeAsync, prelude::DisplayRotation, size::DisplaySize64x48,
+    Ssd1306Async,
+    mode::BufferedGraphicsModeAsync,
+    prelude::{Brightness, DisplayRotation},
+    size::DisplaySize64x48,
 };
 
-use super::Screen;
+use super::{Power, Screen};
 
 pub const DISPLAY_ROTATION: DisplayRotation = DisplayRotation::Rotate180;
 
@@ -66,7 +69,14 @@ pub async fn draw_screen<DI: AsyncWriteOnlyDataCommand>(
             }
         }
     }
-    display.flush().await
+    display.flush().await?;
+    display
+        .set_brightness(match screen.power {
+            Power::Dim => Brightness::DIMMEST,
+            Power::On | Power::Off => Brightness::NORMAL,
+        })
+        .await?;
+    display.set_display_on(screen.power != Power::Off).await
 }
 
 #[cfg(test)]

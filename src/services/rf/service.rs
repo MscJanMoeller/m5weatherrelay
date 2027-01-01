@@ -22,7 +22,7 @@ use super::{
     measurements::{Measurements, UpdateOutcome},
     resources::Resources,
     sensors::{self, PROFILE_ID, SensorData},
-    task::{Config, Hardware},
+    task::Hardware,
 };
 use crate::platform::{
     I2cDevice,
@@ -58,16 +58,15 @@ impl Service {
     /// is tried again by [`Self::run`].
     pub async fn new(
         hardware: Hardware,
-        config: Config,
         settings: SettingsHandle,
         resources: &'static Resources,
     ) -> Self {
-        // The chosen home sensor, if one was ever chosen, replaces the factory default.
-        let home_sensor = match settings.home_sensor().await {
-            Some(HomeSensor(chosen)) => chosen.as_ref().and_then(sensors::resolve_sensor),
-            None => config.home_sensor,
+        let measurements = match settings.home_sensor().await {
+            Some(HomeSensor(chosen)) => {
+                Measurements::new(chosen.as_ref().and_then(sensors::resolve_sensor))
+            }
+            None => Measurements::adopting_home(),
         };
-        let measurements = Measurements::new(home_sensor);
         // Readers wait for the first snapshot, so it is there before the radio is set up.
         resources.measurements.sender().send(measurements.clone());
 
@@ -242,7 +241,8 @@ impl Service {
                         })
                     );
                 }
-                Ok(self.process_packet(&buffer[..packet.len]))
+                let signal_dbm = packet.rssi_half_dbm / 2;
+                Ok(self.process_packet(&buffer[..packet.len], signal_dbm))
             }
             Err(RadioError::InvalidPacketLength(length)) => {
                 log_warn!("SX1262: unexpected packet length {}", length);
@@ -269,7 +269,7 @@ impl Service {
 
     /// Decodes a packet and, if it is valid, adds it to the measurements and publishes them.
     /// Returns whether it was a sensor's packet.
-    fn process_packet(&mut self, packet: &[u8]) -> bool {
+    fn process_packet(&mut self, packet: &[u8], signal_dbm: i16) -> bool {
         let decoded = self.profile.decode(packet, |invalid| {
             log!(
                 "{} {}: invalid packet: {:?}",
@@ -313,6 +313,7 @@ impl Service {
         );
         match update {
             Ok(update) => {
+                self.measurements.set_signal_dbm(device, signal_dbm);
                 if let UpdateOutcome::Discovered(alias) = update {
                     log!(
                         "Measurements: {}{} = {} {} device 0x{:08x}",

@@ -77,19 +77,21 @@ relay stores it.
 | 3 s | Allow Wi-Fi setup and Home Assistant key setup for 60 s |
 | 10 s, release, then 3 s within 10 s | Erase all settings and reboot |
 
-The reset erases Wi-Fi, API key, names and home sensor, never the eFuse key.
+While you hold the button, the display tells what holding on leads to. The reset
+erases Wi-Fi, API key, names and home sensor, never the eFuse key.
 
 ### Display
 
-Home shows temperature and humidity of the *home sensor*. The other screens list
-all sensors, one value per row:
+Home shows temperature and humidity of the *home sensor*. A short press goes
+through the other screens: all sensors, one value per row, then the network
+address and host name.
 
 ```text
-HOME 01     WIND        RAIN/SUN    POWER
-21.4C       01 A3.2m/s  01 R12.3mm  01 B1.32V
-            01 G6.1m/s  01 rOFF     01 S4.85V
-H63%        01 D270deg  01 L12klx
-                        01 U5.2
+HOME 01     WIND        RAIN/SUN    POWER       SIGNAL      NETWORK
+21.4C       01 A3.2m/s  01 R12.3mm  01 B1.32V   01 -87dBm   192.168.
+            01 G6.1m/s  01 rOFF     01 S4.85V               178.59
+H63%        01 D270deg  01 L12klx                           m5weatherr
+                        01 U5.2                             elay
 ```
 
 - `01` is the sensor's alias; the home sensor is always `01`. A `CLIMATE` screen
@@ -98,14 +100,17 @@ H63%        01 D270deg  01 L12klx
   received for 60 s (values show `--`) and `?` when unknown.
 - `A` average wind, `G` gust, `D` direction, `R` rain counter, `r` rain detected,
   `L` light, `U` UV index, `B` battery, `S` supercapacitor.
+- `SIGNAL` helps to place the relay: closer to 0 dBm is stronger.
 - Top right: Wi-Fi state. Top line messages: `SETUP OK`, `CONNECT`, `FIND ME`,
   `CFG ERROR` and reset progress.
+- The display dims after 1 minute and turns off after 10 minutes without a button
+  press or a new message. A short press on a dark display only wakes it.
 
 ### Home Assistant
 
 Each sensor received provides: temperature, humidity, wind speed, wind gust, wind
 direction, illuminance, UV index, rain total, rain, battery voltage, supercap
-voltage and last seen. Outdated values become *unavailable*.
+voltage, last seen and signal strength. Outdated values become *unavailable*.
 
 The relay itself provides:
 
@@ -116,8 +121,10 @@ The relay itself provides:
 | Uptime, Wi-Fi signal, IP address | Diagnostics |
 | Packets received, Packets rejected | Reception diagnostics |
 | Last restart | Why the relay restarted, see [crash reports](#crash-reports) |
+| Restart | Button that restarts the relay |
 
-- Until you choose a home sensor, the ID in [main.rs](src/main.rs) is used.
+- Until you choose a *Home sensor*, the display uses the first sensor heard after
+  each start and the entity shows *None*. Choose a sensor to keep it.
 - A sensor's ID can change when it is re-paired; it then appears as new entities.
 - For daily rain, add a *Utility Meter* helper on **Rain total**.
 - To see the relay's log, enable *Subscribe to logs from the device* in the
@@ -186,7 +193,8 @@ espflash monitor --port COM3 --non-interactive --no-reset
 | Symptom | Cause and action |
 | --- | --- |
 | `CFG ERROR` | eFuse key missing or stored data unreadable; see the `Settings:` log lines. If the key is fine, erase all settings. |
-| `!` and `--` | No packet for 60 s. Check the sensor's power, distance and band. After 5 minutes of silence the relay restarts its radio. |
+| `!` and `--`, or `WAITING FOR SENSOR` | No packet for 60 s, or none since the start. Check the sensor's power, distance and band. After 5 minutes of silence the relay restarts its radio. |
+| Dark display | It turns off when idle. Press the button. |
 | `?` on home | The home sensor was not received. Choose it in Home Assistant. |
 | `SET HOME` | The home sensor is set to *None*. |
 | Home Assistant cannot find the relay | mDNS needs the same network; otherwise add it by IP address. |

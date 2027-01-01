@@ -16,6 +16,13 @@ pub enum ButtonEvent {
     ResetConfirmed,
 }
 
+/// What keeping the button held leads to next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    Setup,
+    Reset,
+}
+
 pub struct Button {
     raw: bool,
     stable: bool,
@@ -45,6 +52,22 @@ impl Button {
 
     pub fn reset_pending(&self) -> bool {
         self.reset_deadline_ms.is_some()
+    }
+
+    pub fn pressed(&self) -> bool {
+        self.stable
+    }
+
+    /// The next step of a hold that has passed the long press, until the reset is requested.
+    pub fn holding(&self) -> Option<Hold> {
+        if !self.stable || self.reset_pending() {
+            return None;
+        }
+        match (self.long_fired, self.setup_fired, self.reset_fired) {
+            (true, false, _) => Some(Hold::Setup),
+            (true, true, false) => Some(Hold::Reset),
+            _ => None,
+        }
     }
 
     pub fn update(&mut self, pressed: bool, now_ms: u64) -> Option<ButtonEvent> {

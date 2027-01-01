@@ -8,16 +8,39 @@ in Home Assistant's built-in ESPHome integration.
 | --- | --- |
 | Plaintext and Noise (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) framing | TCP sockets |
 | API 1.19 subset | mDNS (`_esphomelib._tcp`) |
-| Sensor, binary sensor, text sensor, select and text entities | Key storage |
+| 14 [entity kinds](#entity-kinds) | Key storage |
 | Runtime key provisioning | Randomness |
 | Time request, log forwarding, configuration wizard | Clock and timeouts |
 
 Not supported: API passwords, user-defined actions, OTA, Bluetooth proxy.
 
+## Entity kinds
+
+Each `Kind` has its `Value` for the state and its `Command` for what a client
+wants.
+
+| Kind | State | Commands |
+| --- | --- | --- |
+| Sensor, binary sensor, text sensor | Number, on/off, text | – |
+| Select, text | Text | Choose or enter a text |
+| Button | – | Press |
+| Switch | On/off | On/off |
+| Number | Number | Set |
+| Light | On/off, brightness | On/off, brightness |
+| Cover (blind, garage door) | Position, movement | Position, stop |
+| Fan | On/off, speed | On/off, speed |
+| Lock | Lock state | Lock, unlock, open |
+| Event (doorbell, key press) | –, see `event_frame` | – |
+| Climate (thermostat) | Mode, target and current temperature, action | Mode, target temperature |
+
+Not supported: light colour, cover tilt, fan direction and oscillation, climate
+with two target temperatures, presets or humidity.
+
 ## Usage
 
-Implement `Entities` (`count`, `entity`, `reading`), then run one `Session` per
-connection: write every frame it hands out, then feed it what you read.
+Implement `Entities` (`count`, `entity`, `reading`, and `options` for selects and
+events), then run one `Session` per connection: write every frame it hands out,
+then feed it what you read.
 
 ```rust
 use std::{
@@ -58,7 +81,8 @@ command is taken or a key update is answered.
 | Call | Purpose |
 | --- | --- |
 | `request_states` | Send the states again after values changed. Disconnects the client if the entity count or `Entities::layout` changed, so that it lists them again. |
-| `take_command` | A client set a select or text: apply it, then `request_states`. |
+| `take_command` | A client controls an entity: apply it if it is valid (the session does not check it), then `request_states`. |
+| `event_frame` | Tell a subscribed client about an event. It is lost if none is connected. |
 | `request_time`, `take_time` | Ask the client for the Unix time. |
 | `request_ping` | Ping a quiet client. Clients only ping a silent device, so a device that keeps sending states must ask itself. |
 | `log_level`, `log_frame` | Forward log lines to a subscribed client. |
@@ -88,8 +112,11 @@ a different one.
 ## Limits
 
 Frames from the client up to 256 bytes, to the client up to 1024. Entity names and
-text values 48 bytes, select 17 options of 24 bytes, log lines 240 bytes, wizard
-`MAX_WIZARD_LEN` bytes.
+text values 48 bytes, log lines 240 bytes, wizard `MAX_WIZARD_LEN` bytes.
+
+Selects and events have no fixed number of options, but those of one entity must
+fit one frame (about 35 options of 24 bytes), or the session closes. Clients can
+only choose options up to 48 bytes.
 
 ## Test
 

@@ -30,7 +30,6 @@ use m5weatherrelay::{
         wifi::{self, WifiHandle},
     },
 };
-use rf_sensor::{SensorModelKey, model::DeviceId};
 use static_cell::StaticCell;
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -184,16 +183,6 @@ async fn main(spawner: Spawner) {
                 busy: radio_busy,
                 io_expander: I2cDevice::new(i2c_bus),
             },
-            rf::Config {
-                // Set to the complete identity printed when a sensor is first received.
-                home_sensor: Some(DeviceId {
-                    model: SensorModelKey {
-                        vendor: rf_ecowitt::VENDOR,
-                        model_id: rf_ecowitt::WS90_MODEL_ID,
-                    },
-                    device: 0x01136c,
-                }),
-            },
             settings,
             &RF,
         )
@@ -228,6 +217,7 @@ async fn main(spawner: Spawner) {
                 wifi,
                 improv,
                 esphome,
+                stack,
             },
             &HMI,
         )

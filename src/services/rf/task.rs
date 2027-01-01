@@ -1,7 +1,6 @@
 //! The Embassy task of the RF service.
 
 use esp_hal::gpio::{Input, Output};
-use rf_sensor::model::DeviceId;
 
 use super::{resources::Resources, service::Service};
 use crate::{
@@ -20,20 +19,13 @@ pub struct Hardware {
     pub io_expander: I2cDevice,
 }
 
-pub struct Config {
-    /// The sensor the front panel shows first until a choice is stored. Set it to the complete
-    /// identity printed when a sensor is first received.
-    pub home_sensor: Option<DeviceId>,
-}
-
 #[embassy_executor::task]
 pub async fn task(
     hardware: Hardware,
-    config: Config,
     settings: SettingsHandle,
     resources: &'static Resources,
 ) -> ! {
-    Service::new(hardware, config, settings, resources)
+    Service::new(hardware, settings, resources)
         .await
         .run()
         .await

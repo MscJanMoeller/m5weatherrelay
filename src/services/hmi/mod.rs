@@ -24,7 +24,7 @@ mod service;
 #[cfg(target_arch = "riscv32")]
 mod task;
 
-pub use controller::{Command, Controller, Event, Screen};
+pub use controller::{Command, Controller, Event, Power, Screen};
 #[cfg(target_arch = "riscv32")]
 pub use {
     handle::HmiHandle,

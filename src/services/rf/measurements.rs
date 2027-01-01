@@ -10,7 +10,7 @@ use core::time::Duration;
 use heapless::Vec;
 use rf_sensor::model::{DeviceId, Measurement, MeasurementKind, Sample};
 
-const DEVICE_CAPACITY: usize = 16;
+pub const DEVICE_CAPACITY: usize = 16;
 const KIND_COUNT: usize = 11;
 /// The label of the home sensor.
 const HOME_ALIAS: [u8; 2] = *b"01";
@@ -62,6 +62,7 @@ pub struct Device {
     stale_after_ms: Option<u64>,
     values: [Option<Measurement>; KIND_COUNT],
     last_seen_ms: u64,
+    signal_dbm: Option<i16>,
 }
 
 impl Device {
@@ -99,6 +100,8 @@ pub struct Reception {
 #[derive(Clone)]
 pub struct Measurements {
     home_sensor: Option<DeviceId>,
+    /// No home sensor was ever chosen, so the first sensor heard becomes it.
+    adopts_home: bool,
     devices: Vec<Device, DEVICE_CAPACITY>,
     next_alias: u16,
     generation: u32,
@@ -111,6 +114,7 @@ impl Measurements {
     pub fn new(home_sensor: Option<DeviceId>) -> Self {
         Self {
             home_sensor,
+            adopts_home: false,
             devices: Vec::new(),
             next_alias: 2,
             generation: 0,
@@ -118,13 +122,32 @@ impl Measurements {
         }
     }
 
+    /// Without any choice, the first sensor heard becomes the home sensor.
+    pub fn adopting_home() -> Self {
+        Self {
+            adopts_home: true,
+            ..Self::new(None)
+        }
+    }
+
     pub fn home_sensor(&self) -> Option<DeviceId> {
         self.home_sensor
+    }
+
+    /// The home sensor as the user chose it; `None` while one was only adopted.
+    pub fn chosen_home_sensor(&self) -> Option<DeviceId> {
+        self.home_sensor.filter(|_| !self.adopts_home)
+    }
+
+    /// Whether the next sensor heard becomes the home sensor.
+    pub fn home_pending(&self) -> bool {
+        self.adopts_home && self.home_sensor.is_none()
     }
 
     /// Makes `home_sensor` the one the front panel shows first, which keeps the alias `01`. If
     /// both the new and the old home sensor are known, they swap aliases.
     pub fn set_home_sensor(&mut self, home_sensor: Option<DeviceId>) {
+        self.adopts_home = false;
         if self.home_sensor == home_sensor {
             return;
         }
@@ -185,6 +208,22 @@ impl Measurements {
             None
         } else {
             device.values[index(kind)]
+        }
+    }
+
+    /// The signal strength of the device's last packet in dBm, unless the device went stale.
+    pub fn signal_dbm(&self, device: &Device, now_ms: u64) -> Option<i16> {
+        if self.freshness(device, now_ms) == Freshness::Stale {
+            None
+        } else {
+            device.signal_dbm
+        }
+    }
+
+    /// Records the signal strength of the packet that was just accepted from `id`.
+    pub fn set_signal_dbm(&mut self, id: DeviceId, dbm: i16) {
+        if let Some(device) = self.devices.iter_mut().find(|device| device.id == id) {
+            device.signal_dbm = Some(dbm);
         }
     }
 
@@ -257,6 +296,9 @@ impl Measurements {
             self.generation = self.generation.wrapping_add(1);
             Ok(UpdateOutcome::Existing)
         } else {
+            if self.home_pending() {
+                self.home_sensor = Some(id);
+            }
             let alias = if self.home_sensor == Some(id) {
                 // The label of the home sensor goes to the new device; its holder, if any, gets
                 // another one.
@@ -278,6 +320,7 @@ impl Measurements {
                     stale_after_ms,
                     values,
                     last_seen_ms: now_ms,
+                    signal_dbm: None,
                 })
                 .map_err(|_| UpdateError::CapacityExceeded)?;
             self.generation = self.generation.wrapping_add(1);
@@ -613,6 +656,39 @@ mod tests {
             .update(&empty(5), &TEMPERATURE_ONLY, None, 0)
             .unwrap();
         assert_eq!(aliases(&measurements), [(1, *b"02"), (5, *b"01")]);
+    }
+
+    #[test]
+    fn the_first_sensor_heard_becomes_the_home_sensor_unless_one_was_chosen() {
+        let mut measurements = Measurements::adopting_home();
+        assert!(measurements.home_pending());
+        for n in [7, 8] {
+            measurements
+                .update(&empty(n), &TEMPERATURE_ONLY, None, 0)
+                .unwrap();
+        }
+        assert_eq!(measurements.home_sensor(), Some(id(7)));
+        assert_eq!(aliases(&measurements), [(7, *b"01"), (8, *b"02")]);
+
+        // Choosing none before anything was heard is a choice too.
+        let mut measurements = Measurements::adopting_home();
+        measurements.set_home_sensor(None);
+        measurements
+            .update(&empty(7), &TEMPERATURE_ONLY, None, 0)
+            .unwrap();
+        assert_eq!(measurements.home_sensor(), None);
+    }
+
+    #[test]
+    fn the_signal_strength_goes_missing_when_stale() {
+        let mut measurements = Measurements::new(None);
+        measurements
+            .update(&empty(1), &TEMPERATURE_ONLY, timeout_ms(100), 0)
+            .unwrap();
+        measurements.set_signal_dbm(id(1), -51);
+        let device = measurements.device(id(1)).unwrap();
+        assert_eq!(measurements.signal_dbm(device, 99), Some(-51));
+        assert_eq!(measurements.signal_dbm(device, 100), None);
     }
 
     #[test]
