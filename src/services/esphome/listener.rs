@@ -19,7 +19,7 @@
 use embassy_futures::select::{Either4, select, select4};
 use embassy_net::tcp::{Error, TcpSocket};
 use embassy_time::{Duration, Instant, Timer};
-use esphome_api_embedded::{Command, Identity, LogLevel, Session, noise::KEY_LEN};
+use esphome_api_embedded::{Command, Identity, KEY_LEN, LogLevel, Session};
 
 use super::{
     PORT,

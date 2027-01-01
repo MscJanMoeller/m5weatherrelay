@@ -73,13 +73,13 @@ impl Cipher {
     }
 }
 
-/// The traffic keys that result from a completed handshake.
-pub struct Transport {
+/// The traffic ciphers that result from a completed handshake.
+pub struct Ciphers {
     recv: Cipher,
     send: Cipher,
 }
 
-impl Transport {
+impl Ciphers {
     /// Encrypts `buf[..len]` in place and appends the tag, returning the new length.
     pub fn seal(&mut self, buf: &mut [u8], len: usize) -> Result<usize, Error> {
         self.send.seal(&[], buf, len)
@@ -155,15 +155,15 @@ impl Symmetric {
         Ok(tag)
     }
 
-    fn split(&self) -> Result<Transport, Error> {
+    fn split(&self) -> Result<Ciphers, Error> {
         let (mut initiator_key, mut responder_key, _) = hkdf(&self.chaining_key, &[])?;
-        let transport = Transport {
+        let ciphers = Ciphers {
             recv: Cipher::new(&initiator_key),
             send: Cipher::new(&responder_key),
         };
         initiator_key.zeroize();
         responder_key.zeroize();
-        Ok(transport)
+        Ok(ciphers)
     }
 }
 
@@ -204,7 +204,7 @@ pub fn respond(
     prologue: &[&[u8]],
     ephemeral: &[u8; KEY_LEN],
     message: &[u8],
-) -> Result<([u8; HANDSHAKE_LEN], Transport), Error> {
+) -> Result<([u8; HANDSHAKE_LEN], Ciphers), Error> {
     let message: &[u8; HANDSHAKE_LEN] = message.try_into().map_err(|_| Error)?;
     let (initiator_ephemeral, tag) = message.split_at(KEY_LEN);
     let initiator_ephemeral: [u8; KEY_LEN] = initiator_ephemeral.try_into().map_err(|_| Error)?;

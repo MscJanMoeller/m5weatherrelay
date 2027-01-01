@@ -48,7 +48,7 @@ use std::{
     net::TcpStream,
 };
 
-use esphome_api_embedded::{Entities, Identity, Session, noise::KEY_LEN};
+use esphome_api_embedded::{Entities, Identity, KEY_LEN, Session};
 
 fn serve(
     mut stream: TcpStream,

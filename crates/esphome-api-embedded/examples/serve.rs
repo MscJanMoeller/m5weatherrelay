@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use esphome_api_embedded::{
     Category, ClimateAction, ClimateMode, Command, CoverOperation, Entities, Entity, Identity,
-    Kind, LockAction, LockState, LogLevel, Reading, Session, StateClass, Text, Value,
+    Kind, LockAction, LockState, LogLevel, Session, StateClass, Text, Value,
 };
 
 const IDENTITY: Identity = Identity {
@@ -241,7 +241,7 @@ impl Entities for Demo {
         })
     }
 
-    fn reading(&self, index: usize) -> Option<Reading> {
+    fn reading(&self, index: usize) -> Option<Value> {
         let seconds = self.started.elapsed().as_secs_f32();
         let state = self.state.lock().unwrap();
         let value = match index {
@@ -288,10 +288,7 @@ impl Entities for Demo {
             }
             _ => return None,
         };
-        Some(Reading {
-            key: 1000 + index as u32,
-            value,
-        })
+        Some(value)
     }
 
     fn options(&self, index: usize, option: &mut dyn FnMut(&str)) {

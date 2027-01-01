@@ -10,8 +10,7 @@
 use core::{fmt::Write as _, net::Ipv4Addr};
 
 use esphome_api_embedded::{
-    Category, Command, Entities, Entity, Kind as EntityKind, Reading, StateClass, Text, Value,
-    entity::NAME_CAPACITY,
+    Category, Command, Entities, Entity, Kind as EntityKind, NAME_CAPACITY, StateClass, Text, Value,
 };
 use heapless::{String, Vec};
 use rf_sensor::model::{DeviceId, MeasurementKind, MeasurementValue};
@@ -352,14 +351,14 @@ impl Entities for RelayEntities<'_> {
         }
     }
 
-    fn reading(&self, index: usize) -> Option<Reading> {
-        let (key, value) = match self.locate(index)? {
+    fn reading(&self, index: usize) -> Option<Value> {
+        Some(match self.locate(index)? {
             Slot::Measurement(device, kind) => {
                 let measured = self
                     .measurements
                     .value(device, kind, self.now_ms)
                     .map(|measurement| measurement.value());
-                let value = if kind.is_numeric() {
+                if kind.is_numeric() {
                     Value::Sensor(match measured {
                         Some(MeasurementValue::Numeric(value)) => Some(value),
                         _ => None,
@@ -369,20 +368,15 @@ impl Entities for RelayEntities<'_> {
                         Some(MeasurementValue::Binary(active)) => Some(active),
                         _ => None,
                     })
-                };
-                (key(device, describe(kind).code), value)
+                }
             }
-            Slot::LastSeen(device) => (
-                key(device, LAST_SEEN_CODE),
-                Value::TextSensor(self.last_seen(device)),
-            ),
+            Slot::LastSeen(device) => Value::TextSensor(self.last_seen(device)),
             Slot::Signal(device) => {
                 let dbm = self.measurements.signal_dbm(device, self.now_ms);
-                (key(device, SIGNAL_CODE), Value::Sensor(dbm.map(f32::from)))
+                Value::Sensor(dbm.map(f32::from))
             }
-            Slot::Relay(item) => (item.key(), self.relay_value(item)?),
-        };
-        Some(Reading { key, value })
+            Slot::Relay(item) => self.relay_value(item)?,
+        })
     }
 
     fn options(&self, index: usize, option: &mut dyn FnMut(&str)) {
@@ -584,7 +578,7 @@ mod tests {
     }
 
     fn value(entities: &RelayEntities, index: usize) -> Value {
-        entities.reading(index).unwrap().value
+        entities.reading(index).unwrap()
     }
 
     fn label(entities: &RelayEntities, index: usize) -> std::string::String {
@@ -626,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_are_unique_stable_and_shared_with_the_readings() {
+    fn keys_are_unique_and_stable() {
         let measurements = two_devices();
         let names = DeviceNames::default();
         let entities = entities(&measurements, &names);
@@ -634,17 +628,8 @@ mod tests {
             .map(|index| entities.entity(index).unwrap().key)
             .collect();
         assert_eq!(keys.len(), 26);
-        for index in 0..entities.count() {
-            // The button has no state.
-            if index == relay(&entities, Item::Restart) {
-                assert!(entities.reading(index).is_none());
-                continue;
-            }
-            assert_eq!(
-                entities.entity(index).unwrap().key,
-                entities.reading(index).unwrap().key
-            );
-        }
+        // The button has no state.
+        assert!(entities.reading(relay(&entities, Item::Restart)).is_none());
         // Pinned: changing a key makes Home Assistant forget the entity's history.
         let key = |index| entities.entity(index).unwrap().key;
         assert_eq!(key(0), 0xbe44_f93d);
@@ -718,7 +703,7 @@ mod tests {
             let entity = entities.entity(index).unwrap();
             let reading = entities.reading(index).unwrap();
             assert_eq!(matches!(entity.kind, EntityKind::Sensor { .. }), numeric);
-            assert_eq!(matches!(reading.value, Value::Sensor(_)), numeric);
+            assert_eq!(matches!(reading, Value::Sensor(_)), numeric);
         }
         assert_eq!(entities.entity(8).unwrap().category, Category::Diagnostic);
         assert_eq!(entities.entity(0).unwrap().category, Category::Primary);
@@ -751,7 +736,6 @@ mod tests {
             }
             .reading(index)
             .unwrap()
-            .value
         };
         assert_eq!(at(999, 0), Value::Sensor(Some(21.4)));
         assert_eq!(at(999, 10), Value::BinarySensor(Some(true)));

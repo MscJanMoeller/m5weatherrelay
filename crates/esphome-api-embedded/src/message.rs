@@ -6,6 +6,22 @@
 
 use femtopb::{EnumValue, Enumeration, Repeated, item_encoding};
 
+use crate::entity::{
+    ClimateAction, ClimateMode, CoverOperation, LockAction, LockState, StateClass,
+};
+
+/// A protobuf varint.
+pub fn varint(mut value: usize) -> heapless::Vec<u8, 10> {
+    let mut bytes = heapless::Vec::new();
+    // Cannot overflow: a `usize` has at most 64 bits.
+    while value >= 0x80 {
+        let _ = bytes.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    let _ = bytes.push(value as u8);
+    bytes
+}
+
 pub const HELLO_REQUEST: u16 = 1;
 pub const HELLO_RESPONSE: u16 = 2;
 pub const DISCONNECT_REQUEST: u16 = 5;
@@ -66,16 +82,6 @@ pub const DEVICE_WIZARD_REQUEST: u16 = 156;
 pub const DEVICE_WIZARD_RESPONSE: u16 = 157;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
-pub enum StateClass {
-    #[default]
-    None = 0,
-    Measurement = 1,
-    TotalIncreasing = 2,
-    Total = 3,
-    MeasurementAngle = 4,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
 pub enum EntityCategory {
     #[default]
     None = 0,
@@ -105,69 +111,12 @@ impl LogLevel {
     }
 }
 
-/// How a cover moves.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
-pub enum CoverOperation {
-    #[default]
-    Idle = 0,
-    Opening = 1,
-    Closing = 2,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
-pub enum LockState {
-    #[default]
-    Unknown = 0,
-    Locked = 1,
-    Unlocked = 2,
-    Jammed = 3,
-    Locking = 4,
-    Unlocking = 5,
-    Opening = 6,
-    Open = 7,
-}
-
-/// What a client wants a lock to do.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
-pub enum LockAction {
-    #[default]
-    Unlock = 0,
-    Lock = 1,
-    /// Unlatch the door.
-    Open = 2,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
 pub enum ColorMode {
     #[default]
     Unknown = 0,
     OnOff = 1,
     Brightness = 3,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
-pub enum ClimateMode {
-    #[default]
-    Off = 0,
-    HeatCool = 1,
-    Cool = 2,
-    Heat = 3,
-    FanOnly = 4,
-    Dry = 5,
-    Auto = 6,
-}
-
-/// What a thermostat is doing right now.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
-pub enum ClimateAction {
-    #[default]
-    Off = 0,
-    Cooling = 2,
-    Heating = 3,
-    Idle = 4,
-    Drying = 5,
-    Fan = 6,
-    Defrosting = 7,
 }
 
 /// Why the device asks a client to disconnect.
@@ -310,6 +259,11 @@ pub struct ListEntitiesSelectResponse<'a> {
     pub entity_category: EnumValue<EntityCategory>,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+impl ListEntitiesSelectResponse<'_> {
+    /// The field number of `options`.
+    pub const OPTIONS_FIELD: u8 = 6;
 }
 
 #[derive(Clone, Debug, PartialEq, femtopb::Message)]
@@ -621,6 +575,11 @@ pub struct ListEntitiesEventResponse<'a> {
     pub event_types: Repeated<'a, &'a str, item_encoding::String>,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
+impl ListEntitiesEventResponse<'_> {
+    /// The field number of `event_types`.
+    pub const OPTIONS_FIELD: u8 = 9;
 }
 
 #[derive(Clone, Debug, PartialEq, femtopb::Message)]

@@ -1,10 +1,7 @@
 //! What the device exposes to the client: what it reports, and what the client may control.
 
+use femtopb::Enumeration;
 use heapless::String;
-
-pub use crate::message::{
-    ClimateAction, ClimateMode, CoverOperation, LockAction, LockState, StateClass,
-};
 
 /// Longest entity name a session can announce.
 pub const NAME_CAPACITY: usize = 48;
@@ -13,6 +10,74 @@ pub const TEXT_CAPACITY: usize = 48;
 
 /// A string value: the state of a text sensor, a select or a text.
 pub type Text = String<TEXT_CAPACITY>;
+
+/// How the values of a sensor develop over time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
+pub enum StateClass {
+    #[default]
+    None = 0,
+    Measurement = 1,
+    TotalIncreasing = 2,
+    Total = 3,
+    MeasurementAngle = 4,
+}
+
+/// How a cover moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
+pub enum CoverOperation {
+    #[default]
+    Idle = 0,
+    Opening = 1,
+    Closing = 2,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
+pub enum LockState {
+    #[default]
+    Unknown = 0,
+    Locked = 1,
+    Unlocked = 2,
+    Jammed = 3,
+    Locking = 4,
+    Unlocking = 5,
+    Opening = 6,
+    Open = 7,
+}
+
+/// What a client wants a lock to do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
+pub enum LockAction {
+    #[default]
+    Unlock = 0,
+    Lock = 1,
+    /// Unlatch the door.
+    Open = 2,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
+pub enum ClimateMode {
+    #[default]
+    Off = 0,
+    HeatCool = 1,
+    Cool = 2,
+    Heat = 3,
+    FanOnly = 4,
+    Dry = 5,
+    Auto = 6,
+}
+
+/// What a thermostat is doing right now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Enumeration)]
+pub enum ClimateAction {
+    #[default]
+    Off = 0,
+    Cooling = 2,
+    Heating = 3,
+    Idle = 4,
+    Drying = 5,
+    Fan = 6,
+    Defrosting = 7,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
@@ -144,12 +209,6 @@ pub enum Value {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Reading {
-    pub key: u32,
-    pub value: Value,
-}
-
 /// A client's wish to control the entity with this `key`; a part that is `None` stays as it is.
 /// The session does not check a command against the entity: the device decides whether to follow
 /// it, and tells the client the outcome by sending the states again.
@@ -211,7 +270,7 @@ pub trait Entities {
     fn count(&self) -> usize;
     fn entity(&self, index: usize) -> Option<Entity>;
     /// The state of the entity; `None` for one without, such as a button or an event.
-    fn reading(&self, index: usize) -> Option<Reading>;
+    fn reading(&self, index: usize) -> Option<Value>;
 
     /// Hands out the options of a select, or the types of an event, one by one. The session may
     /// ask more than once and expects the same each time.

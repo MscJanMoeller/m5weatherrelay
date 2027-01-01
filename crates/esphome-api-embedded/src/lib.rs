@@ -2,16 +2,18 @@
 #![cfg_attr(not(test), no_std)]
 
 mod base64;
-pub mod entity;
-pub mod frame;
-pub mod message;
-pub mod noise;
-pub mod session;
+mod entity;
+mod entity_messages;
+mod message;
+mod noise;
+mod session;
+mod transport;
 mod zstd;
 
 pub use entity::{
     Category, ClimateAction, ClimateMode, Command, CoverOperation, Entities, Entity, Kind,
-    LockAction, LockState, Reading, StateClass, Text, Value,
+    LockAction, LockState, NAME_CAPACITY, StateClass, TEXT_CAPACITY, Text, Value,
 };
 pub use message::LogLevel;
+pub use noise::KEY_LEN;
 pub use session::{Identity, MAX_LOG_LEN, MAX_WIZARD_LEN, Session};
