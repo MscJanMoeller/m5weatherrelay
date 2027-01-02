@@ -12,7 +12,7 @@ mod zstd;
 
 pub use entity::{
     Category, ClimateAction, ClimateMode, Command, CoverOperation, Entities, Entity, Kind,
-    LockAction, LockState, NAME_CAPACITY, StateClass, TEXT_CAPACITY, Text, Value,
+    LockAction, LockState, NAME_CAPACITY, StateClass, SubDevice, TEXT_CAPACITY, Text, Value,
 };
 pub use message::LogLevel;
 pub use noise::KEY_LEN;

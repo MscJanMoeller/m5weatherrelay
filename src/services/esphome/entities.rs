@@ -1,16 +1,19 @@
 //! Presents the relay as the entities a Home Assistant client sees.
 //!
-//! Every measurement a device can report becomes one entity, followed by two that tell when the
-//! device was last heard and how strong its signal was. The entity list follows the devices'
-//! capabilities in discovery order, and ends with the relay's own entities: its settings, its
-//! diagnostics and a button that restarts it. Keys are derived from the identity, not from the
-//! position, so Home Assistant keeps its history when devices appear in another order after a
-//! restart.
+//! Each sensor is a sub-device with an entity per measurement it can report, followed by its
+//! diagnostics: when it was last heard, how strong its signal was and what it is. The relay's own
+//! entities come last: its settings, its diagnostics and its buttons.
+//!
+//! Home Assistant identifies an entity by its sub-device, kind and name, and shows the name after
+//! that of the device, so a sensor's entities are named after the measurement alone. Sub-device
+//! IDs are hashes of the sensor's identity, and keys of the identity and name, so neither
+//! changes when sensors are heard in another order.
 
 use core::{fmt::Write as _, net::Ipv4Addr};
 
 use esphome_api_embedded::{
-    Category, Command, Entities, Entity, Kind as EntityKind, NAME_CAPACITY, StateClass, Text, Value,
+    Category, Command, Entities, Entity, Kind as EntityKind, NAME_CAPACITY, StateClass, SubDevice,
+    TEXT_CAPACITY, Text, Value,
 };
 use heapless::{String, Vec};
 use rf_sensor::model::{DeviceId, MeasurementKind, MeasurementValue};
@@ -24,20 +27,12 @@ use crate::services::{
 const FNV_OFFSET: u32 = 0x811c_9dc5;
 const FNV_PRIME: u32 = 0x0100_0193;
 
-/// Leaves room in the entity name for the device number and the label.
-const MODEL_NAME_CHARACTERS: usize = 20;
-
-/// The longest label of a sensor among the options.
-const OPTION_CAPACITY: usize = 24;
+/// The longest label of a sensor, which names its sub-device and its option.
+const LABEL_CAPACITY: usize = 24;
 /// None and every sensor; a home sensor not heard yet has its place kept among them.
 const MAX_OPTIONS: usize = DEVICE_CAPACITY + 1;
 /// Not a sensor: the choice of no home sensor.
 const NO_SENSOR: &str = "None";
-
-/// Part of the key of a device's "Last seen"; never renumber, like the codes of the measurements.
-const LAST_SEEN_CODE: u8 = 12;
-/// Part of the key of a device's "Signal"; never renumber either.
-const SIGNAL_CODE: u8 = 13;
 
 /// The entities of the relay: those of all devices in `measurements`, valued as of `now_ms`,
 /// then its own.
@@ -59,6 +54,7 @@ pub struct RelayEntities<'a> {
 pub enum Change {
     HomeSensor(Option<DeviceId>),
     Names(DeviceNames),
+    CleanUpOldSensors,
     Restart,
 }
 
@@ -84,11 +80,12 @@ enum Item {
     PacketsReceived,
     PacketsRejected,
     LastRestart,
+    CleanUpOldSensors,
     Restart,
 }
 
 impl Item {
-    const ALL: [Item; 10] = [
+    const ALL: [Item; 11] = [
         Item::HomeSensor,
         Item::DeviceName,
         Item::Hostname,
@@ -98,108 +95,13 @@ impl Item {
         Item::PacketsReceived,
         Item::PacketsRejected,
         Item::LastRestart,
+        Item::CleanUpOldSensors,
         Item::Restart,
     ];
 
-    /// Part of the entity key; never renumber, or Home Assistant loses its history.
-    fn code(self) -> u8 {
-        match self {
-            Item::HomeSensor => 1,
-            Item::DeviceName => 2,
-            Item::Hostname => 3,
-            Item::Uptime => 4,
-            Item::WifiSignal => 5,
-            Item::IpAddress => 6,
-            Item::PacketsReceived => 7,
-            Item::PacketsRejected => 8,
-            Item::LastRestart => 9,
-            Item::Restart => 10,
-        }
-    }
-
-    fn key(self) -> u32 {
-        fnv(b"relay\0".iter().copied().chain([self.code()]))
-    }
-}
-
-enum Slot<'a> {
-    Measurement(&'a Device, MeasurementKind),
-    LastSeen(&'a Device),
-    Signal(&'a Device),
-    Relay(Item),
-}
-
-/// An option of the home sensor select: a sensor, or none.
-struct Choice {
-    label: String<OPTION_CAPACITY>,
-    sensor: Option<DeviceId>,
-}
-
-impl<'a> RelayEntities<'a> {
-    fn locate(&self, mut index: usize) -> Option<Slot<'a>> {
-        for device in self.measurements.devices() {
-            let kinds = device.capabilities();
-            if let Some(&kind) = kinds.get(index) {
-                return Some(Slot::Measurement(device, kind));
-            }
-            index -= kinds.len();
-            match index {
-                0 => return Some(Slot::LastSeen(device)),
-                1 => return Some(Slot::Signal(device)),
-                _ => index -= 2,
-            }
-        }
-        Item::ALL.get(index).copied().map(Slot::Relay)
-    }
-
-    /// None, every sensor heard so far, and the home sensor if it was not heard yet. A sensor
-    /// that cannot fit is left out; the home sensor is the last of them.
-    fn choices(&self) -> Vec<Choice, MAX_OPTIONS> {
-        let mut choices = Vec::new();
-        let none = Choice {
-            label: String::try_from(NO_SENSOR).unwrap_or_default(),
-            sensor: None,
-        };
-        let _ = choices.push(none);
-        let heard = self.measurements.devices().iter().map(Device::id);
-        let home = self.measurements.home_sensor();
-        let unheard = home.filter(|home| self.measurements.device(*home).is_none());
-        for id in heard.chain(unheard) {
-            let _ = choices.push(Choice {
-                label: sensor_label(id),
-                sensor: Some(id),
-            });
-        }
-        choices
-    }
-
-    /// Decides what a command from a client changes, if it is valid.
-    pub fn interpret(&self, command: &Command) -> Result<Change, Refusal> {
-        match command {
-            Command::Select { key, option } if *key == Item::HomeSensor.key() => self
-                .choices()
-                .iter()
-                .find(|choice| choice.label.as_str() == option.as_str())
-                .map(|choice| Change::HomeSensor(choice.sensor))
-                .ok_or(Refusal::UnknownOption),
-            Command::Text { key, text } if *key == Item::DeviceName.key() => {
-                DeviceNames::new(self.names.hostname(), text)
-                    .map(Change::Names)
-                    .map_err(Refusal::InvalidName)
-            }
-            Command::Text { key, text } if *key == Item::Hostname.key() => {
-                DeviceNames::new(text, self.names.device_name())
-                    .map(Change::Names)
-                    .map_err(Refusal::InvalidName)
-            }
-            Command::Button { key } if *key == Item::Restart.key() => Ok(Change::Restart),
-            _ => Err(Refusal::UnknownSetting),
-        }
-    }
-
-    fn relay_entity(&self, item: Item) -> Entity {
+    fn describe(self) -> (&'static str, Category, EntityKind) {
         use StateClass::{Measurement, TotalIncreasing};
-        let (name, category, kind) = match item {
+        match self {
             Item::HomeSensor => ("Home sensor", Category::Config, EntityKind::Select),
             Item::DeviceName => (
                 "Device name",
@@ -256,6 +158,11 @@ impl<'a> RelayEntities<'a> {
                 Category::Diagnostic,
                 EntityKind::TextSensor { device_class: "" },
             ),
+            Item::CleanUpOldSensors => (
+                "Clean up old sensors",
+                Category::Config,
+                EntityKind::Button { device_class: "" },
+            ),
             Item::Restart => (
                 "Restart",
                 Category::Config,
@@ -263,16 +170,125 @@ impl<'a> RelayEntities<'a> {
                     device_class: "restart",
                 },
             ),
-        };
-        Entity {
-            key: item.key(),
-            name: String::try_from(name).unwrap_or_default(),
-            category,
-            kind,
         }
     }
 
-    /// `None` for the button, which has no state.
+    /// The wizard names the entities by key, so a renamed one needs its new key there.
+    fn key(self) -> u32 {
+        fnv(b"relay\0".iter().copied().chain(self.describe().0.bytes()))
+    }
+}
+
+/// The diagnostics of a sensor, in the order they follow its measurements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Detail {
+    LastSeen,
+    Signal,
+    Manufacturer,
+    Model,
+    SerialNumber,
+    FirmwareVersion,
+}
+
+impl Detail {
+    const ALL: [Detail; 6] = [
+        Detail::LastSeen,
+        Detail::Signal,
+        Detail::Manufacturer,
+        Detail::Model,
+        Detail::SerialNumber,
+        Detail::FirmwareVersion,
+    ];
+}
+
+enum Slot<'a> {
+    Measurement(&'a Device, MeasurementKind),
+    Detail(&'a Device, Detail),
+    Relay(Item),
+}
+
+/// An option of the home sensor select: a sensor, or none.
+struct Choice {
+    label: String<LABEL_CAPACITY>,
+    sensor: Option<DeviceId>,
+}
+
+impl<'a> RelayEntities<'a> {
+    fn locate(&self, mut index: usize) -> Option<Slot<'a>> {
+        for device in self.measurements.devices() {
+            let kinds = device.capabilities();
+            if let Some(&kind) = kinds.get(index) {
+                return Some(Slot::Measurement(device, kind));
+            }
+            index -= kinds.len();
+            if let Some(&detail) = Detail::ALL.get(index) {
+                return Some(Slot::Detail(device, detail));
+            }
+            index -= Detail::ALL.len();
+        }
+        Item::ALL.get(index).copied().map(Slot::Relay)
+    }
+
+    /// None, every sensor heard so far, and the home sensor if it was not heard yet. A sensor
+    /// that cannot fit is left out; the home sensor is the last of them.
+    fn choices(&self) -> Vec<Choice, MAX_OPTIONS> {
+        let mut choices = Vec::new();
+        let none = Choice {
+            label: String::try_from(NO_SENSOR).unwrap_or_default(),
+            sensor: None,
+        };
+        let _ = choices.push(none);
+        let heard = self.measurements.devices().iter().map(Device::id);
+        let home = self.measurements.home_sensor();
+        let unheard = home.filter(|home| self.measurements.device(*home).is_none());
+        for id in heard.chain(unheard) {
+            let _ = choices.push(Choice {
+                label: sensor_label(id),
+                sensor: Some(id),
+            });
+        }
+        choices
+    }
+
+    /// Decides what a command from a client changes, if it is valid.
+    pub fn interpret(&self, command: &Command) -> Result<Change, Refusal> {
+        match command {
+            Command::Select { key, option } if *key == Item::HomeSensor.key() => self
+                .choices()
+                .iter()
+                .find(|choice| choice.label.as_str() == option.as_str())
+                .map(|choice| Change::HomeSensor(choice.sensor))
+                .ok_or(Refusal::UnknownOption),
+            Command::Text { key, text } if *key == Item::DeviceName.key() => {
+                DeviceNames::new(self.names.hostname(), text)
+                    .map(Change::Names)
+                    .map_err(Refusal::InvalidName)
+            }
+            Command::Text { key, text } if *key == Item::Hostname.key() => {
+                DeviceNames::new(text, self.names.device_name())
+                    .map(Change::Names)
+                    .map_err(Refusal::InvalidName)
+            }
+            Command::Button { key } if *key == Item::CleanUpOldSensors.key() => {
+                Ok(Change::CleanUpOldSensors)
+            }
+            Command::Button { key } if *key == Item::Restart.key() => Ok(Change::Restart),
+            _ => Err(Refusal::UnknownSetting),
+        }
+    }
+
+    fn relay_entity(&self, item: Item) -> Entity {
+        let (name, category, kind) = item.describe();
+        Entity {
+            key: item.key(),
+            name: entity_name(name),
+            category,
+            kind,
+            device_id: 0,
+        }
+    }
+
+    /// `None` for the buttons, which have no state.
     fn relay_value(&self, item: Item) -> Option<Value> {
         let reception = self.measurements.reception();
         Some(match item {
@@ -297,12 +313,59 @@ impl<'a> RelayEntities<'a> {
             Item::PacketsReceived => Value::Sensor(Some(reception.accepted as f32)),
             Item::PacketsRejected => Value::Sensor(Some(reception.rejected as f32)),
             Item::LastRestart => Value::TextSensor(text(self.last_restart)),
-            Item::Restart => return None,
+            Item::CleanUpOldSensors | Item::Restart => return None,
         })
     }
 
+    fn detail_entity(device: &Device, detail: Detail) -> Entity {
+        let information = EntityKind::TextSensor { device_class: "" };
+        let (name, kind) = match detail {
+            Detail::LastSeen => (
+                "Last seen",
+                EntityKind::TextSensor {
+                    device_class: "timestamp",
+                },
+            ),
+            Detail::Signal => (
+                "Signal strength",
+                EntityKind::Sensor {
+                    unit: "dBm",
+                    accuracy_decimals: 0,
+                    device_class: "signal_strength",
+                    state_class: StateClass::Measurement,
+                },
+            ),
+            Detail::Manufacturer => ("Manufacturer", information),
+            Detail::Model => ("Model", information),
+            Detail::SerialNumber => ("Serial number", information),
+            Detail::FirmwareVersion => ("Firmware version", information),
+        };
+        Entity {
+            key: key(device, name),
+            name: entity_name(name),
+            category: Category::Diagnostic,
+            kind,
+            device_id: sub_device_id(device.id()),
+        }
+    }
+
+    fn detail_value(&self, device: &Device, detail: Detail) -> Value {
+        let id = device.id();
+        match detail {
+            Detail::LastSeen => Value::TextSensor(self.last_seen(device)),
+            Detail::Signal => {
+                let dbm = self.measurements.signal_dbm(device, self.now_ms);
+                Value::Sensor(dbm.map(f32::from))
+            }
+            Detail::Manufacturer => Value::TextSensor(text(id.model.vendor)),
+            Detail::Model => Value::TextSensor(Some(capitals(id.model.model_id, TEXT_CAPACITY))),
+            Detail::SerialNumber => Value::TextSensor(text(&serial_number(id))),
+            Detail::FirmwareVersion => Value::TextSensor(device.firmware_version().and_then(text)),
+        }
+    }
+
     fn last_seen(&self, device: &Device) -> Option<Text> {
-        let unix_seconds = self.clock.unix_seconds_at(device.last_seen_ms())?;
+        let unix_seconds = self.clock.unix_seconds_at(device.last_seen_ms()?)?;
         text(&utc_timestamp(unix_seconds)?)
     }
 }
@@ -312,7 +375,7 @@ impl Entities for RelayEntities<'_> {
         self.measurements
             .devices()
             .iter()
-            .map(|device| device.capabilities().len() + 2)
+            .map(|device| device.capabilities().len() + Detail::ALL.len())
             .sum::<usize>()
             + Item::ALL.len()
     }
@@ -322,33 +385,24 @@ impl Entities for RelayEntities<'_> {
             Slot::Measurement(device, kind) => {
                 let description = describe(kind);
                 Some(Entity {
-                    key: key(device, description.code),
-                    name: device_entity_name(device, description.label),
+                    key: key(device, description.label),
+                    name: entity_name(description.label),
                     category: description.category,
                     kind: description.kind,
+                    device_id: sub_device_id(device.id()),
                 })
             }
-            Slot::LastSeen(device) => Some(Entity {
-                key: key(device, LAST_SEEN_CODE),
-                name: device_entity_name(device, "Last seen"),
-                category: Category::Diagnostic,
-                kind: EntityKind::TextSensor {
-                    device_class: "timestamp",
-                },
-            }),
-            Slot::Signal(device) => Some(Entity {
-                key: key(device, SIGNAL_CODE),
-                name: device_entity_name(device, "Signal"),
-                category: Category::Diagnostic,
-                kind: EntityKind::Sensor {
-                    unit: "dBm",
-                    accuracy_decimals: 0,
-                    device_class: "signal_strength",
-                    state_class: StateClass::Measurement,
-                },
-            }),
+            Slot::Detail(device, detail) => Some(Self::detail_entity(device, detail)),
             Slot::Relay(item) => Some(self.relay_entity(item)),
         }
+    }
+
+    fn sub_device(&self, index: usize) -> Option<SubDevice> {
+        let id = self.measurements.devices().get(index)?.id();
+        Some(SubDevice {
+            id: sub_device_id(id),
+            name: entity_name(&sensor_label(id)),
+        })
     }
 
     fn reading(&self, index: usize) -> Option<Value> {
@@ -370,11 +424,7 @@ impl Entities for RelayEntities<'_> {
                     })
                 }
             }
-            Slot::LastSeen(device) => Value::TextSensor(self.last_seen(device)),
-            Slot::Signal(device) => {
-                let dbm = self.measurements.signal_dbm(device, self.now_ms);
-                Value::Sensor(dbm.map(f32::from))
-            }
+            Slot::Detail(device, detail) => self.detail_value(device, detail),
             Slot::Relay(item) => self.relay_value(item)?,
         })
     }
@@ -420,46 +470,46 @@ fn truncated(value: &str, limit: usize) -> &str {
     &value[..end]
 }
 
-/// How a sensor is named among the options: its model, cut to fit, and its number.
-fn sensor_label(id: DeviceId) -> String<OPTION_CAPACITY> {
-    let mut number = String::<8>::new();
+/// The part of `value` that fits `limit` bytes, which are at most `N`, in capitals.
+fn capitals<const N: usize>(value: &str, limit: usize) -> String<N> {
+    let mut capitals = String::new();
+    // Cannot overflow: the value was cut to fit.
+    for character in truncated(value, limit).chars() {
+        let _ = capitals.push(character.to_ascii_uppercase());
+    }
+    capitals
+}
+
+/// The number a sensor transmits, which is its serial number.
+fn serial_number(id: DeviceId) -> String<8> {
+    let mut number = String::new();
     // Cannot overflow: a `u32` has at most 8 hexadecimal digits.
     let _ = write!(number, "{:06x}", id.device);
-    let model = truncated(id.model.model_id, OPTION_CAPACITY - 1 - number.len());
-    let mut label = String::new();
+    number
+}
+
+/// How a sensor is named, as a sub-device and among the options: its model in capitals, cut to
+/// fit, and its number.
+fn sensor_label(id: DeviceId) -> String<LABEL_CAPACITY> {
+    let number = serial_number(id);
+    let mut label = capitals(id.model.model_id, LABEL_CAPACITY - 1 - number.len());
     // Cannot overflow: the model was cut to leave room for the rest.
-    let _ = write!(label, "{model} {number}");
+    let _ = write!(label, " {number}");
     label
 }
 
-fn device_entity_name(device: &Device, label: &str) -> String<NAME_CAPACITY> {
-    let model_id = device.id().model.model_id;
-    let model_end = model_id
-        .char_indices()
-        .nth(MODEL_NAME_CHARACTERS)
-        .map_or(model_id.len(), |(end, _)| end);
-    let mut name = String::new();
-    // Cannot overflow: the parts are bounded by `MODEL_NAME_CHARACTERS` and the labels.
-    let _ = write!(
-        name,
-        "{} {:06x} {}",
-        &model_id[..model_end],
-        device.id().device,
-        label
-    );
-    name
+/// An entity or sub-device name; those of the relay fit, as they are fixed or labels.
+fn entity_name(name: &str) -> String<NAME_CAPACITY> {
+    String::try_from(name).unwrap_or_default()
 }
 
 struct Description {
-    /// Part of the entity key; never renumber, or Home Assistant loses its history.
-    code: u8,
     label: &'static str,
     category: Category,
     kind: EntityKind,
 }
 
 fn sensor(
-    code: u8,
     label: &'static str,
     unit: &'static str,
     accuracy_decimals: i32,
@@ -467,7 +517,6 @@ fn sensor(
     state_class: StateClass,
 ) -> Description {
     Description {
-        code,
         label,
         category: Category::Primary,
         kind: EntityKind::Sensor {
@@ -482,37 +531,27 @@ fn sensor(
 fn describe(kind: MeasurementKind) -> Description {
     use StateClass::{Measurement, MeasurementAngle, TotalIncreasing};
     match kind {
-        MeasurementKind::Temperature => {
-            sensor(1, "Temperature", "°C", 1, "temperature", Measurement)
+        MeasurementKind::Temperature => sensor("Temperature", "°C", 1, "temperature", Measurement),
+        MeasurementKind::Humidity => sensor("Humidity", "%", 0, "humidity", Measurement),
+        MeasurementKind::WindAverage => sensor("Wind speed", "m/s", 1, "wind_speed", Measurement),
+        MeasurementKind::WindGust => sensor("Wind gust", "m/s", 1, "wind_speed", Measurement),
+        MeasurementKind::WindDirection => {
+            sensor("Wind direction", "°", 0, "wind_direction", MeasurementAngle)
         }
-        MeasurementKind::Humidity => sensor(2, "Humidity", "%", 0, "humidity", Measurement),
-        MeasurementKind::WindAverage => {
-            sensor(3, "Wind speed", "m/s", 1, "wind_speed", Measurement)
-        }
-        MeasurementKind::WindGust => sensor(4, "Wind gust", "m/s", 1, "wind_speed", Measurement),
-        MeasurementKind::WindDirection => sensor(
-            5,
-            "Wind direction",
-            "°",
-            0,
-            "wind_direction",
-            MeasurementAngle,
-        ),
-        MeasurementKind::Light => sensor(6, "Illuminance", "lx", 0, "illuminance", Measurement),
-        MeasurementKind::UvIndex => sensor(7, "UV index", "UV index", 1, "", Measurement),
+        MeasurementKind::Light => sensor("Illuminance", "lx", 0, "illuminance", Measurement),
+        MeasurementKind::UvIndex => sensor("UV index", "UV index", 1, "", Measurement),
         MeasurementKind::RainTotal => {
-            sensor(8, "Rain total", "mm", 1, "precipitation", TotalIncreasing)
+            sensor("Rain total", "mm", 1, "precipitation", TotalIncreasing)
         }
         MeasurementKind::BatteryVoltage => Description {
             category: Category::Diagnostic,
-            ..sensor(9, "Battery voltage", "V", 2, "voltage", Measurement)
+            ..sensor("Battery voltage", "V", 2, "voltage", Measurement)
         },
         MeasurementKind::SupercapVoltage => Description {
             category: Category::Diagnostic,
-            ..sensor(10, "Supercap voltage", "V", 2, "voltage", Measurement)
+            ..sensor("Supercap voltage", "V", 2, "voltage", Measurement)
         },
         MeasurementKind::RainActive => Description {
-            code: 11,
             label: "Rain",
             category: Category::Primary,
             kind: EntityKind::BinarySensor {
@@ -528,18 +567,25 @@ fn fnv(bytes: impl Iterator<Item = u8>) -> u32 {
     })
 }
 
-/// FNV-1a over the complete identity of the entity.
-fn key(device: &Device, code: u8) -> u32 {
-    let id = device.id();
-    fnv(id
-        .model
+/// The complete identity of a sensor, as bytes to hash.
+fn identity(id: DeviceId) -> impl Iterator<Item = u8> {
+    id.model
         .vendor
         .bytes()
         .chain([0])
         .chain(id.model.model_id.bytes())
         .chain([0])
         .chain(id.device.to_le_bytes())
-        .chain([code]))
+}
+
+/// The key of a sensor's entity: its sensor and name, which Home Assistant identifies it by too.
+fn key(device: &Device, name: &str) -> u32 {
+    fnv(identity(device.id()).chain(name.bytes()))
+}
+
+/// The sub-device of a sensor, never 0, which is the relay.
+fn sub_device_id(id: DeviceId) -> u32 {
+    fnv(identity(id)).max(1)
 }
 
 #[cfg(test)]
@@ -590,16 +636,26 @@ mod tests {
         let measurements = two_devices();
         let names = DeviceNames::default();
         let entities = entities(&measurements, &names);
-        assert_eq!(entities.count(), 26);
+        assert_eq!(entities.count(), 35);
         let name = |index| label(&entities, index);
-        assert_eq!(name(0), "weather 000001 Temperature");
-        assert_eq!(name(10), "weather 000001 Rain");
-        assert_eq!(name(11), "weather 000001 Last seen");
-        assert_eq!(name(12), "weather 000001 Signal");
-        assert_eq!(name(13), "weather 2b3c4d Temperature");
-        assert_eq!(name(14), "weather 2b3c4d Last seen");
-        assert_eq!(name(15), "weather 2b3c4d Signal");
-        let relay_names: std::vec::Vec<_> = (16..26).map(name).collect();
+        assert_eq!(name(0), "Temperature");
+        assert_eq!(name(10), "Rain");
+        assert_eq!(name(17), "Temperature");
+        for first in [11, 18] {
+            let details: std::vec::Vec<_> = (first..first + 6).map(name).collect();
+            assert_eq!(
+                details,
+                [
+                    "Last seen",
+                    "Signal strength",
+                    "Manufacturer",
+                    "Model",
+                    "Serial number",
+                    "Firmware version",
+                ]
+            );
+        }
+        let relay_names: std::vec::Vec<_> = (24..35).map(name).collect();
         assert_eq!(
             relay_names,
             [
@@ -612,42 +668,58 @@ mod tests {
                 "Packets received",
                 "Packets rejected",
                 "Last restart",
+                "Clean up old sensors",
                 "Restart",
             ]
         );
-        assert!(entities.entity(26).is_none());
-        assert!(entities.reading(26).is_none());
+        assert!(entities.entity(35).is_none());
+        assert!(entities.reading(35).is_none());
     }
 
     #[test]
-    fn keys_are_unique_and_stable() {
+    fn each_sensor_is_a_sub_device_with_its_entities() {
+        let mut measurements = two_devices();
+        measurements.remember(id(3), &TEMPERATURE_ONLY, None);
+        let names = DeviceNames::default();
+        let entities = entities(&measurements, &names);
+        let sub_device = |index| {
+            let device = entities.sub_device(index).unwrap();
+            (device.id, std::string::String::from(device.name.as_str()))
+        };
+        assert_eq!(sub_device(0).1, "WEATHER 000001");
+        assert_eq!(sub_device(1).1, "WEATHER 2b3c4d");
+        assert_eq!(sub_device(2).1, "WEATHER 000003");
+        assert_ne!(sub_device(0).0, sub_device(1).0);
+        assert!(entities.sub_device(3).is_none());
+        let device_of = |index| entities.entity(index).unwrap().device_id;
+        for (range, device) in [(0..17, 0), (17..24, 1), (24..31, 2)] {
+            for index in range {
+                assert_eq!(device_of(index), sub_device(device).0, "{index}");
+            }
+        }
+        for index in 31..entities.count() {
+            assert_eq!(device_of(index), 0, "{index}");
+        }
+        // A sensor only remembered has no values yet.
+        assert_eq!(value(&entities, 24), Value::Sensor(None));
+        assert_eq!(value(&entities, 25), Value::TextSensor(None));
+    }
+
+    #[test]
+    fn keys_are_unique_and_the_buttons_have_no_state() {
         let measurements = two_devices();
         let names = DeviceNames::default();
         let entities = entities(&measurements, &names);
         let keys: HashSet<u32> = (0..entities.count())
             .map(|index| entities.entity(index).unwrap().key)
             .collect();
-        assert_eq!(keys.len(), 26);
-        // The button has no state.
+        assert_eq!(keys.len(), 35);
         assert!(entities.reading(relay(&entities, Item::Restart)).is_none());
-        // Pinned: changing a key makes Home Assistant forget the entity's history.
-        let key = |index| entities.entity(index).unwrap().key;
-        assert_eq!(key(0), 0xbe44_f93d);
-        assert_eq!(key(10), 0xb444_e97f);
-        assert_eq!(key(11), 0xb144_e4c6);
-        assert_eq!(key(12), 0xb244_e659);
-        assert_eq!(key(14), 0x3639_cc93);
-        assert_eq!(key(15), 0x3539_cb00);
-        assert_eq!(key(16), 0x2663_ae25);
-        assert_eq!(key(17), 0x2363_a96c);
-        assert_eq!(key(18), 0x2463_aaff);
-        assert_eq!(key(19), 0x2163_a646);
-        assert_eq!(key(20), 0x2263_a7d9);
-        assert_eq!(key(21), 0x1f63_a320);
-        assert_eq!(key(22), 0x2063_a4b3);
-        assert_eq!(key(23), 0x2d63_b92a);
-        assert_eq!(key(24), 0x2e63_babd);
-        assert_eq!(key(25), 0x2b63_b604);
+        assert!(
+            entities
+                .reading(relay(&entities, Item::CleanUpOldSensors))
+                .is_none()
+        );
     }
 
     #[test]
@@ -680,8 +752,10 @@ mod tests {
             assert_eq!(*platform, expected, "{key}");
         }
         for index in relay_start..entities.count() {
-            // Not a setting, so the wizard leaves it out.
-            if index == relay(&entities, Item::Restart) {
+            // Not settings, so the wizard leaves them out.
+            if index == relay(&entities, Item::Restart)
+                || index == relay(&entities, Item::CleanUpOldSensors)
+            {
                 continue;
             }
             let entity = entities.entity(index).unwrap();
@@ -756,17 +830,14 @@ mod tests {
                 device: u32::MAX,
             },
             values: vec![],
+            firmware: None,
         };
         measurements.update(&sensor, &ALL_KINDS, None, 0).unwrap();
         let names = DeviceNames::default();
         let entities = entities(&measurements, &names);
-        for (index, kind) in ALL_KINDS.iter().enumerate() {
-            let name = entities.entity(index).unwrap().name;
-            assert!(name.ends_with(describe(*kind).label), "{name}");
-        }
-        assert!(label(&entities, ALL_KINDS.len()).ends_with("Last seen"));
-        let option = sensor_label(sensor.id);
-        assert_eq!(option.as_str(), "a-very-long-mod ffffffff");
+        let name = entities.sub_device(0).unwrap().name;
+        assert_eq!(name.as_str(), "A-VERY-LONG-MOD ffffffff");
+        assert_eq!(sensor_label(sensor.id).as_str(), name.as_str());
     }
 
     #[test]
@@ -796,6 +867,33 @@ mod tests {
             value(&entities(clock), 1),
             Value::TextSensor(text("2026-05-01T12:44:53Z"))
         );
+    }
+
+    #[test]
+    fn a_sensor_tells_what_it_is_and_its_firmware_once_heard() {
+        let mut measurements = Measurements::new(None);
+        measurements
+            .update(&sample(0x2b3c), &ALL_KINDS, timeout_ms(1000), 0)
+            .unwrap();
+        measurements.remember(id(3), &TEMPERATURE_ONLY, None);
+        let names = DeviceNames::default();
+        // The measurements are stale by now; what the sensor is does not go stale.
+        let entities = RelayEntities {
+            now_ms: 1000,
+            ..entities(&measurements, &names)
+        };
+        // Manufacturer, model, serial number and firmware version.
+        let details = |first: usize| {
+            (first..first + 4)
+                .map(|index| value(&entities, index))
+                .collect::<std::vec::Vec<_>>()
+        };
+        let expected = |serial, firmware| {
+            [Some("Example"), Some("WEATHER"), Some(serial), firmware]
+                .map(|value| Value::TextSensor(value.and_then(text)))
+        };
+        assert_eq!(details(13), expected("002b3c", Some("1.6.0")));
+        assert_eq!(details(20), expected("000003", None));
     }
 
     #[test]
@@ -855,7 +953,7 @@ mod tests {
         let names = DeviceNames::default();
         let fresh = entities(&measurements, &names);
         assert_eq!(value(&fresh, 12), Value::Sensor(Some(-87.0)));
-        assert_eq!(value(&fresh, 15), Value::Sensor(None));
+        assert_eq!(value(&fresh, 19), Value::Sensor(None));
         let stale = RelayEntities {
             now_ms: 1000,
             ..fresh
@@ -864,12 +962,16 @@ mod tests {
     }
 
     #[test]
-    fn the_restart_button_restarts_the_relay() {
+    fn the_buttons_restart_the_relay_and_clean_up_old_sensors() {
         let measurements = two_devices();
         let names = DeviceNames::default();
         let entities = entities(&measurements, &names);
         let press = |item: Item| entities.interpret(&Command::Button { key: item.key() });
         assert_eq!(press(Item::Restart), Ok(Change::Restart));
+        assert_eq!(
+            press(Item::CleanUpOldSensors),
+            Ok(Change::CleanUpOldSensors)
+        );
         assert_eq!(press(Item::Uptime), Err(Refusal::UnknownSetting));
     }
 
@@ -923,7 +1025,7 @@ mod tests {
         let names = DeviceNames::default();
         assert_eq!(
             options(&entities(&measurements, &names)),
-            ["None", "weather 000001", "weather 2b3c4d"]
+            ["None", "WEATHER 000001", "WEATHER 2b3c4d"]
         );
         assert_eq!(
             home_state(&entities(&measurements, &names)),
@@ -932,7 +1034,7 @@ mod tests {
         measurements.set_home_sensor(Some(id(0x2b3c4d)));
         assert_eq!(
             home_state(&entities(&measurements, &names)),
-            Value::Select(text("weather 2b3c4d"))
+            Value::Select(text("WEATHER 2b3c4d"))
         );
     }
 
@@ -960,11 +1062,11 @@ mod tests {
         let layout = entities(&measurements, &names).layout();
         assert_eq!(
             options(&entities(&measurements, &names)),
-            ["None", "weather 000001", "weather 000007"]
+            ["None", "WEATHER 000001", "WEATHER 000007"]
         );
         assert_eq!(
             home_state(&entities(&measurements, &names)),
-            Value::Select(text("weather 000007"))
+            Value::Select(text("WEATHER 000007"))
         );
         // Heard now: the same options.
         measurements
@@ -972,7 +1074,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             options(&entities(&measurements, &names)),
-            ["None", "weather 000001", "weather 000007"]
+            ["None", "WEATHER 000001", "WEATHER 000007"]
         );
         assert_eq!(entities(&measurements, &names).layout(), layout);
     }
@@ -1002,7 +1104,7 @@ mod tests {
         let names = DeviceNames::default();
         assert_eq!(options(&entities(&measurements, &names)).len(), 17);
         // Not a sensor of the registry: a long identity is cut to fit.
-        assert!(sensor_label(id(u32::MAX)).len() <= OPTION_CAPACITY);
+        assert!(sensor_label(id(u32::MAX)).len() <= LABEL_CAPACITY);
     }
 
     #[test]
@@ -1015,7 +1117,7 @@ mod tests {
             option: text(option).unwrap(),
         };
         assert_eq!(
-            entities.interpret(&select("weather 2b3c4d")),
+            entities.interpret(&select("WEATHER 2b3c4d")),
             Ok(Change::HomeSensor(Some(id(0x2b3c4d))))
         );
         assert_eq!(
@@ -1023,7 +1125,7 @@ mod tests {
             Ok(Change::HomeSensor(None))
         );
         assert_eq!(
-            entities.interpret(&select("weather 000099")),
+            entities.interpret(&select("WEATHER 000099")),
             Err(Refusal::UnknownOption)
         );
         assert_eq!(

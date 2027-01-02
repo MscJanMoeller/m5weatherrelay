@@ -26,8 +26,8 @@ mod task;
 
 pub use messages::{StorageStatus, UpdateError};
 pub use types::{
-    ApiKey, DEVICE_NAME_CAPACITY, DeviceNames, HOSTNAME_CAPACITY, HomeSensor, NameError, SensorId,
-    WifiCredentials,
+    ApiKey, DEVICE_NAME_CAPACITY, DeviceNames, HOSTNAME_CAPACITY, HomeSensor, KnownSensors,
+    NameError, SensorId, WifiCredentials,
 };
 
 #[cfg(target_arch = "riscv32")]

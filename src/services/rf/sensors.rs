@@ -1,8 +1,9 @@
 //! Application-level composition of RF profiles and sensor decoders.
 
-use rf_sensor::{SensorModelKey, model::DeviceId};
+use rf_sensor::{SensorModelDefinition, SensorModelKey, model::DeviceId};
 
-use crate::services::settings::SensorId;
+use super::measurements::Measurements;
+use crate::services::settings::{KnownSensors, SensorId};
 
 rf_sensor::sensor_registry! {
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,24 +11,47 @@ rf_sensor::sensor_registry! {
     models: [Ws90 => rf_ecowitt::Ws90],
 }
 
-/// The sensor a stored identity names, or `None` if this build has no such model.
-pub fn resolve_sensor(sensor: &SensorId) -> Option<DeviceId> {
+fn model_of(sensor: &SensorId) -> Option<&'static SensorModelDefinition<SensorData>> {
     registry()
         .ok()?
         .models()
         .find(|model| model.vendor == sensor.vendor() && model.model_id == sensor.model_id())
-        .map(|model| DeviceId {
-            model: SensorModelKey {
-                vendor: model.vendor,
-                model_id: model.model_id,
-            },
-            device: sensor.device(),
-        })
+}
+
+/// The sensor a stored identity names, or `None` if this build has no such model.
+pub fn resolve_sensor(sensor: &SensorId) -> Option<DeviceId> {
+    model_of(sensor).map(|model| DeviceId {
+        model: SensorModelKey {
+            vendor: model.vendor,
+            model_id: model.model_id,
+        },
+        device: sensor.device(),
+    })
 }
 
 /// The identity to store for a sensor, or `None` if a name is too long to store.
 pub fn sensor_identity(id: DeviceId) -> Option<SensorId> {
     SensorId::new(id.model.vendor, id.model.model_id, id.device)
+}
+
+/// Adds the stored sensors to `measurements`, in their order; one of a model this build does not
+/// have is left out.
+pub fn restore_sensors(measurements: &mut Measurements, sensors: &KnownSensors) {
+    for sensor in &sensors.0 {
+        if let (Some(model), Some(id)) = (model_of(sensor), resolve_sensor(sensor)) {
+            measurements.remember(id, model.capabilities, model.stale_after);
+        }
+    }
+}
+
+/// The identities of all sensors in `measurements`, to be stored.
+pub fn known_sensors(measurements: &Measurements) -> KnownSensors {
+    let devices = measurements.devices().iter();
+    KnownSensors(
+        devices
+            .filter_map(|device| sensor_identity(device.id()))
+            .collect(),
+    )
 }
 
 /// The profile the firmware listens on: 868 MHz unless a `ws90-*` feature
@@ -50,6 +74,21 @@ mod tests {
     fn the_selected_firmware_profile_is_registered() {
         let profile = registry().unwrap().select_profile(PROFILE_ID).unwrap();
         assert_eq!(profile.id(), PROFILE_ID);
+    }
+
+    #[test]
+    fn stored_sensors_are_restored_and_stored_again() {
+        let sensor = |model_id, device| SensorId::new(rf_ecowitt::VENDOR, model_id, device);
+        let ws90 = |device| sensor(rf_ecowitt::WS90_MODEL_ID, device).unwrap();
+        let mut stored = KnownSensors::default();
+        for sensor in [ws90(1), sensor("ws91", 2).unwrap(), ws90(3)] {
+            stored.0.push(sensor).unwrap();
+        }
+        let mut measurements = Measurements::new(None);
+        restore_sensors(&mut measurements, &stored);
+        let restored: std::vec::Vec<_> = known_sensors(&measurements).0.into_iter().collect();
+        assert_eq!(restored, [ws90(1), ws90(3)]);
+        assert!(!measurements.devices()[0].capabilities().is_empty());
     }
 
     #[test]

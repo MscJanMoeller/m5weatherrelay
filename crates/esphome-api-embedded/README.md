@@ -38,9 +38,9 @@ with two target temperatures, presets or humidity.
 
 ## Usage
 
-Implement `Entities` (`count`, `entity`, `reading`, and `options` for selects and
-events), then run one `Session` per connection: write every frame it hands out,
-then feed it what you read.
+Implement `Entities` (`count`, `entity`, `reading`, `options` for selects and
+events, and `sub_device` for [sub-devices](#sub-devices)), then run one `Session`
+per connection: write every frame it hands out, then feed it what you read.
 
 ```rust
 use std::{
@@ -91,6 +91,17 @@ command is taken or a key update is answered.
 
 See [`examples/serve.rs`](examples/serve.rs) for all of them.
 
+## Sub-devices
+
+A device that serves others, such as a gateway for radio sensors, lists them with
+`sub_device` and sets `Entity::device_id`. Home Assistant shows each as a device
+of its own, connected through the serving one. Keys must stay unique across all
+of them.
+
+Home Assistant identifies an entity by its sub-device ID, kind and name, not by
+its key: renaming an entity or moving it makes a new one. Name entities without
+their device, as Home Assistant adds it.
+
 ## Key provisioning
 
 `Session::encrypted` is for a device that has a key. `Session::unprovisioned`
@@ -116,7 +127,8 @@ text values 48 bytes, log lines 240 bytes, wizard `MAX_WIZARD_LEN` bytes.
 
 Selects and events have no fixed number of options, but those of one entity must
 fit one frame (about 35 options of 24 bytes), or the session closes. Clients can
-only choose options up to 48 bytes.
+only choose options up to 48 bytes. The sub-devices must fit one frame with the
+device info (about 30 names of 12 bytes), or the session closes.
 
 ## Test
 

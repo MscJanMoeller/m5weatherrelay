@@ -49,24 +49,28 @@ pub(super) struct Service {
     profile: RfProfile<SensorData>,
     health: RadioHealth,
     measurements: Measurements,
+    settings: SettingsHandle,
     home_sensor_changes: HomeSensorReceiver,
+    /// The sensors changed since they were stored.
+    sensors_unsaved: bool,
     resources: &'static Resources,
 }
 
 impl Service {
-    /// Publishes the first, empty snapshot and starts the radio. A radio that does not start
-    /// is tried again by [`Self::run`].
+    /// Publishes the first snapshot, with the sensors known from before, and starts the radio. A
+    /// radio that does not start is tried again by [`Self::run`].
     pub async fn new(
         hardware: Hardware,
         settings: SettingsHandle,
         resources: &'static Resources,
     ) -> Self {
-        let measurements = match settings.home_sensor().await {
+        let mut measurements = match settings.home_sensor().await {
             Some(HomeSensor(chosen)) => {
                 Measurements::new(chosen.as_ref().and_then(sensors::resolve_sensor))
             }
             None => Measurements::adopting_home(),
         };
+        sensors::restore_sensors(&mut measurements, &settings.loaded_sensors().await);
         // Readers wait for the first snapshot, so it is there before the radio is set up.
         resources.measurements.sender().send(measurements.clone());
 
@@ -82,7 +86,9 @@ impl Service {
             profile,
             health: RadioHealth::default(),
             measurements,
+            settings,
             home_sensor_changes: settings.home_sensor_changes(),
+            sensors_unsaved: false,
             resources,
         };
         service.restart_radio().await;
@@ -154,7 +160,10 @@ impl Service {
             let event = select3(
                 irq_or_restart,
                 heartbeat.next(),
-                self.home_sensor_changes.changed(),
+                select(
+                    self.home_sensor_changes.changed(),
+                    self.resources.clean_up.wait(),
+                ),
             )
             .await;
             match event {
@@ -181,10 +190,17 @@ impl Service {
                     }
                     self.restart_radio().await;
                 }
-                Either3::Third(HomeSensor(chosen)) => {
+                Either3::Third(Either::First(HomeSensor(chosen))) => {
                     let chosen = chosen.as_ref().and_then(sensors::resolve_sensor);
                     self.measurements.set_home_sensor(chosen);
                     self.publish();
+                }
+                Either3::Third(Either::Second(())) => {
+                    if self.measurements.remove_unheard() {
+                        log!("Measurements: removed the sensors not heard since the start");
+                        self.sensors_unsaved = true;
+                        self.publish();
+                    }
                 }
                 Either3::Second(()) => {
                     if cfg!(feature = "verbose-rf-logs") {
@@ -197,6 +213,17 @@ impl Service {
                     }
                 }
             }
+            if core::mem::take(&mut self.sensors_unsaved) {
+                self.store_sensors().await;
+            }
+        }
+    }
+
+    /// Stores the sensors, so that they are known after a restart.
+    async fn store_sensors(&self) {
+        let known = sensors::known_sensors(&self.measurements);
+        if let Err(error) = self.settings.set_known_sensors(known).await {
+            log_warn!("Measurements: the sensors were not stored: {:?}", error);
         }
     }
 
@@ -323,6 +350,7 @@ impl Service {
                         device.model.model_id,
                         device.device
                     );
+                    self.sensors_unsaved = true;
                 }
             }
             Err(error) => log_warn!(

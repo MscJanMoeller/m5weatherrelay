@@ -227,16 +227,17 @@ impl<'a> Session<'a> {
         Some(self.transport.frame(len))
     }
 
-    /// A frame announcing an event of the entity with this `key`, if the client subscribed to
-    /// states. `event_type` is one of the entity's [`Entities::options`].
+    /// A frame announcing an event of the entity with this `key` on the sub-device `device_id`,
+    /// if the client subscribed to states. `event_type` is one of the entity's
+    /// [`Entities::options`].
     ///
     /// Call it like [`Self::log_frame`].
-    pub fn event_frame(&mut self, key: u32, event_type: &str) -> Option<&[u8]> {
+    pub fn event_frame(&mut self, device_id: u32, key: u32, event_type: &str) -> Option<&[u8]> {
         // Only a client that proved the key can subscribe.
         if !self.transport.is_open() || self.job != Job::Idle || !self.subscribed {
             return None;
         }
-        let len = entity_messages::write_event(&mut self.transport, key, event_type)?;
+        let len = entity_messages::write_event(&mut self.transport, device_id, key, event_type)?;
         Some(self.transport.frame(len))
     }
 
@@ -435,7 +436,7 @@ impl<'a> Session<'a> {
                     },
                 )
             }
-            Job::DeviceInfo => self.write_device_info(),
+            Job::DeviceInfo => self.write_device_info(entities),
             Job::Capabilities => {
                 let wizard = self.wizard().map(|_| message::WizardCapabilities {
                     configured: true,
@@ -512,12 +513,15 @@ impl<'a> Session<'a> {
         )
     }
 
-    fn write_device_info(&mut self) -> Option<usize> {
+    fn write_device_info(&mut self, entities: &dyn Entities) -> Option<usize> {
         let mut mac = String::<17>::new();
         let [a, b, c, d, e, f] = self.identity.mac;
         write!(mac, "{a:02X}:{b:02X}:{c:02X}:{d:02X}:{e:02X}:{f:02X}").ok()?;
-        self.transport.send(
-            message::DEVICE_INFO_RESPONSE,
+        // Sub-devices tell of what the device receives, which only a client that proved the key
+        // may learn.
+        let entities = (!self.provisionable).then_some(entities);
+        entity_messages::write_device_info(
+            &mut self.transport,
             &message::DeviceInfoResponse {
                 name: self.identity.name,
                 mac_address: &mac,
@@ -529,6 +533,7 @@ impl<'a> Session<'a> {
                 api_encryption_provisionable: self.provisionable,
                 ..Default::default()
             },
+            entities,
         )
     }
 }

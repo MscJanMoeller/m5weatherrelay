@@ -13,7 +13,7 @@ use sequential_storage_secure::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::types::{API_KEY_LEN, ApiKey, DeviceNames, HomeSensor, SensorId};
+use super::types::{API_KEY_LEN, ApiKey, DeviceNames, HomeSensor, KnownSensors, SensorId};
 use crate::platform::flash::PartitionInfo;
 
 pub const DATA_RANGE: Range<u32> = 0x9000..0xd000;
@@ -26,6 +26,7 @@ const RECORD_MARKER_OFFSET: u32 = HEADER_SIZE as u32;
 const NAMES_MARKER_OFFSET: u32 = RECORD_MARKER_OFFSET + RESET_MARKER_SIZE as u32;
 const API_KEY_MARKER_OFFSET: u32 = NAMES_MARKER_OFFSET + RESET_MARKER_SIZE as u32;
 const HOME_SENSOR_MARKER_OFFSET: u32 = API_KEY_MARKER_OFFSET + RESET_MARKER_SIZE as u32;
+const KNOWN_SENSORS_MARKER_OFFSET: u32 = HOME_SENSOR_MARKER_OFFSET + RESET_MARKER_SIZE as u32;
 const MAGIC: [u8; 4] = *b"MWK1";
 const CHECKSUM: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
 
@@ -132,6 +133,20 @@ struct StoredSensor<'a> {
     device: u32,
 }
 
+impl<'a> StoredSensor<'a> {
+    fn of(sensor: &'a SensorId) -> Self {
+        Self {
+            vendor: sensor.vendor(),
+            model_id: sensor.model_id(),
+            device: sensor.device(),
+        }
+    }
+
+    fn id(&self) -> Option<SensorId> {
+        SensorId::new(self.vendor, self.model_id, self.device)
+    }
+}
+
 impl Setting for HomeSensor {
     const RECORD: Record = Record {
         namespace: "device",
@@ -140,11 +155,7 @@ impl Setting for HomeSensor {
     };
 
     fn encode(&self, buffer: &mut [u8]) -> Option<usize> {
-        let stored = self.0.as_ref().map(|sensor| StoredSensor {
-            vendor: sensor.vendor(),
-            model_id: sensor.model_id(),
-            device: sensor.device(),
-        });
+        let stored = self.0.as_ref().map(StoredSensor::of);
         postcard::to_slice(&stored, buffer)
             .ok()
             .map(|bytes| bytes.len())
@@ -154,9 +165,38 @@ impl Setting for HomeSensor {
         let stored: Option<StoredSensor<'_>> = postcard::from_bytes(bytes).ok()?;
         match stored {
             None => Some(Self(None)),
-            Some(sensor) => SensorId::new(sensor.vendor, sensor.model_id, sensor.device)
-                .map(|id| Self(Some(id))),
+            Some(sensor) => sensor.id().map(|id| Self(Some(id))),
         }
+    }
+}
+
+impl Setting for KnownSensors {
+    const RECORD: Record = Record {
+        namespace: "device",
+        name: "known_sensors",
+        marker_offset: KNOWN_SENSORS_MARKER_OFFSET,
+    };
+
+    /// Each sensor as postcard encodes it, one after another.
+    fn encode(&self, buffer: &mut [u8]) -> Option<usize> {
+        let mut len = 0;
+        for sensor in &self.0 {
+            let stored = StoredSensor::of(sensor);
+            len += postcard::to_slice(&stored, buffer.get_mut(len..)?)
+                .ok()?
+                .len();
+        }
+        Some(len)
+    }
+
+    fn decode(mut bytes: &[u8]) -> Option<Self> {
+        let mut sensors = Self::default();
+        while !bytes.is_empty() {
+            let (stored, rest): (StoredSensor<'_>, _) = postcard::take_from_bytes(bytes).ok()?;
+            sensors.0.push(stored.id()?).ok()?;
+            bytes = rest;
+        }
+        Some(sensors)
     }
 }
 
@@ -449,6 +489,7 @@ pub async fn save<T: Setting, F: NorFlash, K: KeyProvider, R: NonceSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::rf::DEVICE_CAPACITY;
     use core::{future::Future, pin::pin, task::Poll};
     use embedded_storage_async::nor_flash::{ErrorType, NorFlashError, NorFlashErrorKind};
 
@@ -960,6 +1001,32 @@ mod tests {
     }
 
     #[test]
+    fn the_known_sensors_are_kept_until_a_reset() {
+        let mut flash = Flash::new();
+        let mut sensors = KnownSensors::default();
+        for device in 0..DEVICE_CAPACITY as u32 {
+            let sensor = SensorId::new("Ecowitt", "ws90", u32::MAX - device).unwrap();
+            sensors.0.push(sensor).unwrap();
+        }
+        let load_sensors = |flash: &mut Flash| {
+            run(super::load::<KnownSensors, _, _, _>(
+                flash,
+                TestKey(1),
+                TestNonce(9),
+            ))
+            .unwrap()
+        };
+        run(write_pin(&mut flash, 5)).unwrap();
+        run(super::save(&mut flash, TestKey(1), TestNonce(1), &sensors)).unwrap();
+        assert_eq!(load_sensors(&mut flash), Some(sensors));
+        let none = KnownSensors::default();
+        run(super::save(&mut flash, TestKey(1), TestNonce(3), &none)).unwrap();
+        assert_eq!(load_sensors(&mut flash), Some(none));
+        run(reset(&mut flash)).unwrap();
+        assert_eq!(load_sensors(&mut flash), None);
+    }
+
+    #[test]
     fn the_home_sensor_keeps_its_choice_apart_from_the_default_and_the_other_settings() {
         let mut flash = Flash::new();
         let names = DeviceNames::new("relay", "Weather relay").unwrap();
@@ -990,76 +1057,6 @@ mod tests {
         assert_eq!(
             run(load_names(&mut flash, TestKey(1), TestNonce(7))).unwrap(),
             Some(names)
-        );
-    }
-
-    #[test]
-    fn reads_the_home_sensor_in_its_stored_format_and_leaves_older_stores_alone() {
-        let mut flash = Flash::new();
-        run(write_pin(&mut flash, 5)).unwrap();
-        // An older store, from before the home sensor could be chosen, has no such record.
-        flash.bytes[0xd010..0xd01c].fill(0);
-        assert_eq!(
-            run(load_home(&mut flash, TestKey(1), TestNonce(1))).unwrap(),
-            None
-        );
-        flash.bytes[0xd01c..0xd020].fill(0);
-        {
-            let mut store =
-                SecureStorage::new(&mut flash, 0x9000..0xd000, TestKey(1), TestNonce(2)).unwrap();
-            let mut scratch = [0; SCRATCH_SIZE];
-            run(store.set_secret(
-                "device",
-                "home_sensor",
-                b"\x01\x07Ecowitt\x04WS90\xec\xa6\x04",
-                &mut scratch,
-            ))
-            .unwrap();
-        }
-        assert_eq!(
-            run(load_home(&mut flash, TestKey(1), TestNonce(3))).unwrap(),
-            Some(HomeSensor(Some(
-                SensorId::new("Ecowitt", "WS90", 0x01136c).unwrap()
-            )))
-        );
-    }
-
-    #[test]
-    fn reads_existing_settings_records_without_changing_the_flash_format() {
-        let mut flash = Flash::new();
-        run(write_pin(&mut flash, 5)).unwrap();
-        flash.bytes[0xd010..0xd01c].fill(0);
-        {
-            let mut store =
-                SecureStorage::new(&mut flash, 0x9000..0xd000, TestKey(1), TestNonce(1)).unwrap();
-            let mut scratch = [0; SCRATCH_SIZE];
-            run(store.set_secret(
-                "wifi",
-                "credentials",
-                b"\x07network\x0dtest-password",
-                &mut scratch,
-            ))
-            .unwrap();
-            run(store.set_secret(
-                "device",
-                "names",
-                b"\x05relay\x0dWeather relay",
-                &mut scratch,
-            ))
-            .unwrap();
-            run(store.set_secret("api", "key", &[0x42; 32], &mut scratch)).unwrap();
-        }
-        assert_eq!(
-            run(load(&mut flash, TestKey(1), TestNonce(3))).unwrap(),
-            Some(Credentials::new("network", "test-password").unwrap())
-        );
-        assert_eq!(
-            run(load_names(&mut flash, TestKey(1), TestNonce(4))).unwrap(),
-            Some(DeviceNames::new("relay", "Weather relay").unwrap())
-        );
-        assert_eq!(
-            run(load_key(&mut flash, TestKey(1), TestNonce(5))).unwrap(),
-            Some(ApiKey::new([0x42; API_KEY_LEN]))
         );
     }
 

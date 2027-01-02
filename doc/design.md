@@ -58,7 +58,11 @@ only read it.
 
 - A missing value is unavailable, never carried over. Values expire after the
   timeout of the sensor model.
-- Aliases are assigned in discovery order and are not persisted.
+- The identities of the sensors are stored as `(vendor, model, ID)` when a new one
+  is heard, and restored without values at the next start: Home Assistant removes
+  entities that are not listed. *Clean up old sensors* drops those not heard
+  since the start, except the home sensor; a settings reset drops them all.
+- Aliases are assigned in discovery order, which is stored with the sensors.
 - The home sensor is stored as `(vendor, model, ID)` or as an explicit *None*.
   Until one is chosen, the first sensor heard after a start is adopted in RAM
   only, so a wrong one never sticks. Home Assistant sees only a chosen one.
@@ -69,9 +73,19 @@ The ESPHome Native API needs no broker and no custom integration. The protocol i
 [esphome-api-embedded](../crates/esphome-api-embedded/README.md); the mapping is
 [`entities.rs`](../src/services/esphome/entities.rs).
 
-- Entity keys are hashes of the sensor identity and a fixed code, so they survive
-  restarts and reordering. **Never renumber a code**: Home Assistant would lose
-  the history.
+- Each sensor is a sub-device, its ID a hash of the sensor identity. The relay's
+  own entities belong to the relay.
+- An ESPHome sub-device has no manufacturer, model or serial number, and Home
+  Assistant copies the relay's. A sensor's own are diagnostic text entities until
+  [ESPHome supports them](https://github.com/orgs/esphome/discussions/3920).
+- Home Assistant identifies an entity by sub-device, platform and name, not by its
+  key: **renaming an entity or changing a sub-device ID** makes a new entity and
+  leaves the history behind.
+- Entity names follow Home Assistant's
+  [naming](https://contributors.home-assistant.io/core/entities/naming/): no
+  device name, sentence case.
+- Entity keys are hashes of the sensor identity and the name. They route states and
+  commands, and the wizard names entities by them.
 - Units and device classes are decided here, not in the decoders.
 - A new sensor or changed select options disconnect the client so that it lists
   the entities again.

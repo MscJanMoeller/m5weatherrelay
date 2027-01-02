@@ -23,6 +23,12 @@ impl RfHandle {
         self.0.ready.wait().await;
     }
 
+    /// Drops the sensors not heard since the start, except the home sensor, also from the
+    /// stored ones.
+    pub fn clean_up_old_sensors(&self) {
+        self.0.clean_up.signal(());
+    }
+
     /// A reader of the measurements, who gets a snapshot after every accepted update. Hold it
     /// only as long as it is needed: the number of readers is limited.
     pub fn measurements_changes(&self) -> MeasurementsReceiver {

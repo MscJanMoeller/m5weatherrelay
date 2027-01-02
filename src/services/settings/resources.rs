@@ -5,7 +5,8 @@ use embassy_sync::{
 };
 
 use super::{
-    ApiKey, DeviceNames, HomeSensor, StorageStatus, UpdateError, WifiCredentials, messages::Request,
+    ApiKey, DeviceNames, HomeSensor, KnownSensors, StorageStatus, UpdateError, WifiCredentials,
+    messages::Request,
 };
 use crate::services::{Call, Ready};
 
@@ -22,6 +23,8 @@ pub struct Resources {
     pub(super) storage_status: Watch<Raw, StorageStatus, 1>,
     /// The Wi-Fi credentials stored at startup, signalled once for the startup sequence.
     pub(super) loaded_wifi: Signal<Raw, Option<WifiCredentials>>,
+    /// The sensors heard before the start, signalled once for the RF service.
+    pub(super) loaded_sensors: Signal<Raw, KnownSensors>,
 }
 
 impl Resources {
@@ -34,6 +37,7 @@ impl Resources {
             api_key: Watch::new(),
             storage_status: Watch::new_with(StorageStatus::Loading),
             loaded_wifi: Signal::new(),
+            loaded_sensors: Signal::new(),
         }
     }
 }

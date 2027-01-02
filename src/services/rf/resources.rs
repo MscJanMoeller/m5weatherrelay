@@ -1,6 +1,8 @@
 //! The statically allocated communication primitives of the RF service.
 
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex as Raw, watch::Watch};
+use embassy_sync::{
+    blocking_mutex::raw::CriticalSectionRawMutex as Raw, signal::Signal, watch::Watch,
+};
 
 use super::measurements::Measurements;
 use crate::services::Ready;
@@ -13,6 +15,8 @@ pub struct Resources {
     pub(super) ready: Ready,
     /// The latest snapshot of all measurements; the first one is published as the task starts.
     pub(super) measurements: Watch<Raw, Measurements, MEASUREMENT_READERS>,
+    /// Asks the service to remove the sensors it did not hear since the start.
+    pub(super) clean_up: Signal<Raw, ()>,
 }
 
 impl Resources {
@@ -20,6 +24,7 @@ impl Resources {
         Self {
             ready: Ready::new(),
             measurements: Watch::new(),
+            clean_up: Signal::new(),
         }
     }
 }

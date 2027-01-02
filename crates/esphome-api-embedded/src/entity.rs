@@ -165,11 +165,23 @@ pub enum Category {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entity {
-    /// Stable identifier the client uses to match states with this entity.
+    /// Stable identifier the client uses to match states with this entity. Unique among all
+    /// entities, also those of different sub-devices, as commands carry only the key.
     pub key: u32,
     pub name: String<NAME_CAPACITY>,
     pub category: Category,
     pub kind: Kind,
+    /// The [`SubDevice::id`] of the sub-device it belongs to, or 0 for the device itself.
+    pub device_id: u32,
+}
+
+/// A further device that the device serves, such as a sensor it receives. Clients show it as a
+/// device of its own with its entities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubDevice {
+    /// Not zero. Clients keep what a user set up for it, such as its room, by this number.
+    pub id: u32,
+    pub name: String<NAME_CAPACITY>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -279,9 +291,16 @@ pub trait Entities {
     /// session closes. A client can only choose options up to [`TEXT_CAPACITY`] bytes.
     fn options(&self, _index: usize, _option: &mut dyn FnMut(&str)) {}
 
-    /// Changes whenever something a client learned when it listed the entities changes, other
-    /// than their number: a client that has listed other entities is disconnected, so that it
-    /// lists them again.
+    /// The sub-device at `index`, counted from 0 without gaps. The session may ask more than once
+    /// and expects the same each time. All sub-devices must fit one 1024-byte frame together
+    /// with the rest of the device info, or the session closes.
+    fn sub_device(&self, _index: usize) -> Option<SubDevice> {
+        None
+    }
+
+    /// Changes whenever something a client learned when it listed the entities or asked for the
+    /// device info changes, other than the number of entities: a client that has listed other
+    /// entities is disconnected, so that it lists them again.
     fn layout(&self) -> u32 {
         0
     }

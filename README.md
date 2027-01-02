@@ -78,7 +78,8 @@ relay stores it.
 | 10 s, release, then 3 s within 10 s | Erase all settings and reboot |
 
 While you hold the button, the display tells what holding on leads to. The reset
-erases Wi-Fi, API key, names and home sensor, never the eFuse key.
+erases Wi-Fi, API key, names, home sensor and remembered sensors, never the eFuse
+key.
 
 ### Display
 
@@ -97,7 +98,8 @@ H63%        01 D270deg  01 L12klx                           m5weatherr
 - `01` is the sensor's alias; the home sensor is always `01`. A `CLIMATE` screen
   shows temperature and humidity of the other sensors.
 - The character after the alias is blank for current values, `!` when nothing was
-  received for 60 s (values show `--`) and `?` when unknown.
+  received for 60 s (values show `--`) and `?` when unknown, such as for a
+  remembered sensor just after a restart.
 - `A` average wind, `G` gust, `D` direction, `R` rain counter, `r` rain detected,
   `L` light, `U` UV index, `B` battery, `S` supercapacitor.
 - `SIGNAL` helps to place the relay: closer to 0 dBm is stronger.
@@ -108,9 +110,17 @@ H63%        01 D270deg  01 L12klx                           m5weatherr
 
 ### Home Assistant
 
-Each sensor received provides: temperature, humidity, wind speed, wind gust, wind
-direction, illuminance, UV index, rain total, rain, battery voltage, supercap
-voltage, last seen and signal strength. Outdated values become *unavailable*.
+Each sensor received appears as a device of its own, such as **WS90 00a1b2**,
+connected through the relay. It provides temperature, humidity, wind speed, wind
+gust, wind direction, illuminance, UV index, rain total, rain, battery voltage
+and supercap voltage, as entities such as `sensor.ws90_00a1b2_temperature`.
+Outdated values become *unavailable*. The relay remembers its sensors, so they
+stay after a restart.
+
+Its diagnostics include last seen, signal strength, manufacturer, model, serial
+number (the ID it transmits) and firmware version; the latter is unknown until
+the sensor is heard. The device information of Home Assistant shows the relay's
+manufacturer and model for a sensor too, which the ESPHome API cannot change.
 
 The relay itself provides:
 
@@ -121,11 +131,15 @@ The relay itself provides:
 | Uptime, Wi-Fi signal, IP address | Diagnostics |
 | Packets received, Packets rejected | Reception diagnostics |
 | Last restart | Why the relay restarted, see [crash reports](#crash-reports) |
+| Clean up old sensors | Removes the sensors not heard since the last restart, except the home sensor |
 | Restart | Button that restarts the relay |
 
 - Until you choose a *Home sensor*, the display uses the first sensor heard after
   each start and the entity shows *None*. Choose a sensor to keep it.
-- A sensor's ID can change when it is re-paired; it then appears as new entities.
+- A sensor's ID can change when it is re-paired; it then appears as a new device.
+  To remove the old one, restart the relay, wait a few minutes for your sensors to
+  be heard, then press *Clean up old sensors*. A sensor that is still received,
+  such as a neighbour's, cannot be removed.
 - For daily rain, add a *Utility Meter* helper on **Rain total**.
 - To see the relay's log, enable *Subscribe to logs from the device* in the
   ESPHome integration options and set the logger

@@ -3,7 +3,7 @@
 use embassy_time::{Duration, Timer};
 
 use super::{
-    ApiKey, DeviceNames, HomeSensor, StorageStatus, UpdateError, WifiCredentials,
+    ApiKey, DeviceNames, HomeSensor, KnownSensors, StorageStatus, UpdateError, WifiCredentials,
     messages::Request,
     resources::Resources,
     storage::{Error as StorageError, Storage},
@@ -63,6 +63,7 @@ impl Service {
                 Request::SaveWifi(credentials) => self.save_wifi(&credentials).await,
                 Request::SetDeviceNames(names) => self.set_device_names(names).await,
                 Request::SetHomeSensor(sensor) => self.set_home_sensor(sensor).await,
+                Request::SetKnownSensors(sensors) => self.set_known_sensors(&sensors).await,
                 Request::SetApiKey { expected, key } => self.set_api_key(expected, key).await,
                 Request::Reset => self.reset().await,
             };
@@ -80,11 +81,13 @@ impl Service {
         let resources = self.resources;
         let mut names = DeviceNames::default();
         let mut wifi = None;
+        let mut sensors = KnownSensors::default();
         if let Some(storage) = self.writable() {
             let loaded_names = storage.load::<DeviceNames>().await;
             let loaded_wifi = storage.load::<WifiCredentials>().await;
             let loaded_key = storage.load::<ApiKey>().await;
             let loaded_home = storage.load::<HomeSensor>().await;
+            let loaded_sensors = storage.load::<KnownSensors>().await;
             resources
                 .storage_status
                 .sender()
@@ -108,11 +111,17 @@ impl Service {
                 Ok(None) => {}
                 Err(error) => self.fail("cannot load home sensor", &error),
             }
+            match loaded_sensors {
+                Ok(Some(loaded)) => sensors = loaded,
+                Ok(None) => {}
+                Err(error) => self.fail("cannot load known sensors", &error),
+            }
         } else {
             self.fail("cannot use encrypted storage", &StorageError::Unavailable);
         }
         resources.device_names.sender().send(names);
         resources.loaded_wifi.signal(wifi);
+        resources.loaded_sensors.signal(sensors);
         resources.ready.publish();
     }
 
@@ -178,6 +187,22 @@ impl Service {
                 }
                 Err(error) => {
                     self.fail("failed to save home sensor", &error);
+                    Err(UpdateError::StorageFailed)
+                }
+            },
+            None => {
+                log_warn!("Settings: encrypted storage is unavailable");
+                Err(UpdateError::StorageFailed)
+            }
+        }
+    }
+
+    async fn set_known_sensors(&mut self, sensors: &KnownSensors) -> Result<(), UpdateError> {
+        match self.writable() {
+            Some(storage) => match storage.save(sensors).await {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    self.fail("failed to save known sensors", &error);
                     Err(UpdateError::StorageFailed)
                 }
             },

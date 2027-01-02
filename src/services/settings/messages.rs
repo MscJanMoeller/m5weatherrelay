@@ -1,7 +1,7 @@
 //! The typed messages of the settings service.
 
 #[cfg(target_arch = "riscv32")]
-use super::{ApiKey, DeviceNames, HomeSensor, WifiCredentials};
+use super::{ApiKey, DeviceNames, HomeSensor, KnownSensors, WifiCredentials};
 
 /// Availability of the encrypted settings storage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,6 +25,8 @@ pub enum UpdateError {
 }
 
 #[cfg(target_arch = "riscv32")]
+// The sensor list is large, but the one slot of requests is static and boxing would need the heap.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Request {
     /// Persist credentials that connected successfully.
     SaveWifi(WifiCredentials),
@@ -32,6 +34,8 @@ pub(super) enum Request {
     SetDeviceNames(DeviceNames),
     /// Persist and apply the choice of the home sensor.
     SetHomeSensor(HomeSensor),
+    /// Persist the sensors heard so far.
+    SetKnownSensors(KnownSensors),
     /// Persist the key of the Home Assistant API, unless `expected` is no longer the current key.
     SetApiKey {
         expected: Option<ApiKey>,

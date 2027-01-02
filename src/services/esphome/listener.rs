@@ -251,6 +251,10 @@ async fn apply(service: Context, entities: &RelayEntities<'_>, command: &Command
             Ok(()) => log!("API: the names were changed by the client"),
             Err(error) => log_warn!("API: the names were not stored: {:?}", error),
         },
+        Ok(Change::CleanUpOldSensors) => {
+            log!("API: the client cleans up old sensors");
+            service.rf.clean_up_old_sensors();
+        }
         Ok(Change::Restart) => {
             log!("API: the client restarts the relay");
             esp_hal::system::software_reset();

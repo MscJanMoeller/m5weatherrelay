@@ -1,7 +1,7 @@
 use super::*;
 use crate::entity::{
     Category, ClimateAction, ClimateMode, CoverOperation, Entity, Kind, LockAction, LockState,
-    StateClass, Text, Value,
+    StateClass, SubDevice, Text, Value,
 };
 use crate::entity_messages::{CLIMATE_ACTION, CLIMATE_CURRENT_TEMPERATURE};
 use crate::message::{ColorMode, EntityCategory};
@@ -35,12 +35,14 @@ fn key_request(key: &[u8]) -> std::vec::Vec<u8> {
 struct Fake {
     entities: std::vec::Vec<(Entity, Value)>,
     layout: u32,
+    sub_devices: std::vec::Vec<(u32, &'static str)>,
 }
 
 impl Fake {
     fn new(values: &[Value]) -> Self {
         Self {
             layout: 0,
+            sub_devices: std::vec::Vec::new(),
             entities: values
                 .iter()
                 .enumerate()
@@ -118,6 +120,7 @@ impl Fake {
                             category
                         },
                         kind,
+                        device_id: 0,
                     };
                     (entity, value.clone())
                 })
@@ -150,6 +153,14 @@ impl Entities for Fake {
 
     fn layout(&self) -> u32 {
         self.layout
+    }
+
+    fn sub_device(&self, index: usize) -> Option<SubDevice> {
+        let &(id, name) = self.sub_devices.get(index)?;
+        Some(SubDevice {
+            id,
+            name: String::try_from(name).unwrap(),
+        })
     }
 }
 
@@ -1355,18 +1366,88 @@ fn events_go_to_subscribers() {
     let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
     let mut client = Client::new(&KEY);
     connected(&mut client, &mut session);
-    assert!(session.event_frame(107, "single").is_none());
+    assert!(session.event_frame(0, 107, "single").is_none());
 
     feed(
         &mut session,
         &client.frame(message::SUBSCRIBE_STATES_REQUEST, &[]),
     );
     client.messages(&drain(&mut session, &entities()));
-    let frame = session.event_frame(107, "single").unwrap().to_vec();
+    let frame = session.event_frame(0, 107, "single").unwrap().to_vec();
     let (id, body) = client.message(&frame);
     assert_eq!(id, message::EVENT_RESPONSE);
     let event = message::EventResponse::decode(&body).unwrap();
     assert_eq!((event.key, event.event_type), (107, "single"));
+}
+
+/// Of `entities()`, the first on one sub-device, the last on another, and one on the device.
+fn with_sub_devices() -> Fake {
+    let mut fake = entities();
+    fake.sub_devices = vec![(0xa1b2_c3d4, "Garden"), (7, "Shed")];
+    fake.entities[0].0.device_id = 0xa1b2_c3d4;
+    fake.entities[2].0.device_id = 7;
+    fake
+}
+
+#[test]
+fn sub_devices_are_announced_and_named_by_their_entities() {
+    let entities = with_sub_devices();
+    // The repeated field `devices` of the device info, with a `DeviceInfo` each.
+    let devices: &[u8] = &[
+        0xa2, 0x01, 14, 0x08, 0xd4, 0x87, 0xcb, 0x8d, 0x0a, 0x12, 6, b'G', b'a', b'r', b'd', b'e',
+        b'n', 0xa2, 0x01, 8, 0x08, 7, 0x12, 4, b'S', b'h', b'e', b'd',
+    ];
+    let mut session = Session::encrypted(&IDENTITY, KEY, [9; 32]);
+    let mut client = Client::new(&KEY);
+    connected(&mut client, &mut session);
+
+    feed(
+        &mut session,
+        &client.frame(message::DEVICE_INFO_REQUEST, &[]),
+    );
+    let info = client.messages(&drain(&mut session, &entities));
+    assert!(info[0].1.ends_with(devices), "{:02x?}", info[0].1);
+    message::DeviceInfoResponse::decode(&info[0].1).unwrap();
+
+    feed(
+        &mut session,
+        &client.frame(message::LIST_ENTITIES_REQUEST, &[]),
+    );
+    let listing = client.messages(&drain(&mut session, &entities));
+    let listed: std::vec::Vec<u32> = listing[..2]
+        .iter()
+        .map(|(_, body)| {
+            message::ListEntitiesSensorResponse::decode(body)
+                .unwrap()
+                .device_id
+        })
+        .collect();
+    assert_eq!(listed, [0xa1b2_c3d4, 0]);
+    let binary = message::ListEntitiesBinarySensorResponse::decode(&listing[2].1).unwrap();
+    assert_eq!(binary.device_id, 7);
+
+    feed(
+        &mut session,
+        &client.frame(message::SUBSCRIBE_STATES_REQUEST, &[]),
+    );
+    let states = client.messages(&drain(&mut session, &entities));
+    let sensor = message::SensorStateResponse::decode(&states[0].1).unwrap();
+    assert_eq!(sensor.device_id, 0xa1b2_c3d4);
+    let binary = message::BinarySensorStateResponse::decode(&states[2].1).unwrap();
+    assert_eq!(binary.device_id, 7);
+
+    let frame = session.event_frame(7, 102, "single").unwrap().to_vec();
+    let (_, body) = client.message(&frame);
+    assert_eq!(message::EventResponse::decode(&body).unwrap().device_id, 7);
+
+    // Sub-devices are not told to a client that did not prove the key.
+    let mut session = Session::unprovisioned(&IDENTITY, [9; 32]);
+    feed(
+        &mut session,
+        &plain_frame(message::DEVICE_INFO_REQUEST, &[]),
+    );
+    let (_, body) = plain_message(&drain(&mut session, &entities)[0]);
+    assert!(!body.windows(6).any(|bytes| bytes == b"Garden"));
 }
 
 /// A select with this many options of 24 bytes and one long one.

@@ -174,6 +174,22 @@ pub struct DeviceInfoResponse<'a> {
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
 
+impl DeviceInfoResponse<'_> {
+    /// The field number of the repeated [`SubDeviceInfo`], which the session appends itself.
+    pub const DEVICES_FIELD: usize = 20;
+}
+
+/// An entry of the sub-devices in the device info.
+#[derive(Clone, Debug, PartialEq, femtopb::Message)]
+pub struct SubDeviceInfo<'a> {
+    #[femtopb(uint32, tag = 1)]
+    pub device_id: u32,
+    #[femtopb(string, tag = 2)]
+    pub name: &'a str,
+    #[femtopb(unknown_fields)]
+    pub unknown_fields: femtopb::UnknownFields<'a>,
+}
+
 #[derive(Clone, Debug, PartialEq, femtopb::Message)]
 pub struct ListEntitiesSensorResponse<'a> {
     #[femtopb(fixed32, tag = 2)]
@@ -190,6 +206,8 @@ pub struct ListEntitiesSensorResponse<'a> {
     pub state_class: EnumValue<StateClass>,
     #[femtopb(enumeration, tag = 13)]
     pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(uint32, tag = 14)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -204,6 +222,8 @@ pub struct ListEntitiesBinarySensorResponse<'a> {
     pub device_class: &'a str,
     #[femtopb(enumeration, tag = 9)]
     pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(uint32, tag = 10)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -217,6 +237,8 @@ pub struct SensorStateResponse<'a> {
     pub state: f32,
     #[femtopb(bool, tag = 3)]
     pub missing_state: bool,
+    #[femtopb(uint32, tag = 4)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -229,6 +251,8 @@ pub struct BinarySensorStateResponse<'a> {
     pub state: bool,
     #[femtopb(bool, tag = 3)]
     pub missing_state: bool,
+    #[femtopb(uint32, tag = 4)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -243,6 +267,8 @@ pub struct ListEntitiesTextSensorResponse<'a> {
     pub entity_category: EnumValue<EntityCategory>,
     #[femtopb(string, tag = 8)]
     pub device_class: &'a str,
+    #[femtopb(uint32, tag = 9)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -257,6 +283,8 @@ pub struct ListEntitiesSelectResponse<'a> {
     pub options: Repeated<'a, &'a str, item_encoding::String>,
     #[femtopb(enumeration, tag = 8)]
     pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(uint32, tag = 9)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -276,6 +304,8 @@ pub struct ListEntitiesTextResponse<'a> {
     pub entity_category: EnumValue<EntityCategory>,
     #[femtopb(uint32, tag = 9)]
     pub max_length: u32,
+    #[femtopb(uint32, tag = 12)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -289,6 +319,8 @@ pub struct TextStateResponse<'a> {
     pub state: &'a str,
     #[femtopb(bool, tag = 3)]
     pub missing_state: bool,
+    #[femtopb(uint32, tag = 4)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -314,6 +346,8 @@ pub struct ListEntitiesButtonResponse<'a> {
     pub entity_category: EnumValue<EntityCategory>,
     #[femtopb(string, tag = 8)]
     pub device_class: &'a str,
+    #[femtopb(uint32, tag = 9)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -337,6 +371,8 @@ pub struct ListEntitiesSwitchResponse<'a> {
     pub entity_category: EnumValue<EntityCategory>,
     #[femtopb(string, tag = 9)]
     pub device_class: &'a str,
+    #[femtopb(uint32, tag = 10)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -347,6 +383,8 @@ pub struct SwitchStateResponse<'a> {
     pub key: u32,
     #[femtopb(bool, tag = 2)]
     pub state: bool,
+    #[femtopb(uint32, tag = 3)]
+    pub device_id: u32,
     #[femtopb(bool, tag = 4)]
     pub missing_state: bool,
     #[femtopb(unknown_fields)]
@@ -381,6 +419,8 @@ pub struct ListEntitiesNumberResponse<'a> {
     pub unit_of_measurement: &'a str,
     #[femtopb(string, tag = 13)]
     pub device_class: &'a str,
+    #[femtopb(uint32, tag = 14)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -405,6 +445,8 @@ pub struct ListEntitiesLightResponse<'a> {
     pub supported_color_modes: Repeated<'a, EnumValue<ColorMode>, item_encoding::Enum<ColorMode>>,
     #[femtopb(enumeration, tag = 15)]
     pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(uint32, tag = 16)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -419,6 +461,8 @@ pub struct LightStateResponse<'a> {
     pub brightness: f32,
     #[femtopb(enumeration, tag = 11)]
     pub color_mode: EnumValue<ColorMode>,
+    #[femtopb(uint32, tag = 14)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -453,6 +497,8 @@ pub struct ListEntitiesCoverResponse<'a> {
     pub entity_category: EnumValue<EntityCategory>,
     #[femtopb(bool, tag = 12)]
     pub supports_stop: bool,
+    #[femtopb(uint32, tag = 13)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -465,6 +511,8 @@ pub struct CoverStateResponse<'a> {
     pub position: f32,
     #[femtopb(enumeration, tag = 5)]
     pub current_operation: EnumValue<CoverOperation>,
+    #[femtopb(uint32, tag = 6)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -495,6 +543,8 @@ pub struct ListEntitiesFanResponse<'a> {
     pub supported_speed_count: i32,
     #[femtopb(enumeration, tag = 11)]
     pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(uint32, tag = 13)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -507,6 +557,8 @@ pub struct FanStateResponse<'a> {
     pub state: bool,
     #[femtopb(int32, tag = 6)]
     pub speed_level: i32,
+    #[femtopb(uint32, tag = 8)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -537,6 +589,8 @@ pub struct ListEntitiesLockResponse<'a> {
     pub entity_category: EnumValue<EntityCategory>,
     #[femtopb(bool, tag = 9)]
     pub supports_open: bool,
+    #[femtopb(uint32, tag = 12)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -547,6 +601,8 @@ pub struct LockStateResponse<'a> {
     pub key: u32,
     #[femtopb(enumeration, tag = 2)]
     pub state: EnumValue<LockState>,
+    #[femtopb(uint32, tag = 3)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -573,6 +629,8 @@ pub struct ListEntitiesEventResponse<'a> {
     pub device_class: &'a str,
     #[femtopb(string, repeated, tag = 9)]
     pub event_types: Repeated<'a, &'a str, item_encoding::String>,
+    #[femtopb(uint32, tag = 10)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -588,6 +646,8 @@ pub struct EventResponse<'a> {
     pub key: u32,
     #[femtopb(string, tag = 2)]
     pub event_type: &'a str,
+    #[femtopb(uint32, tag = 3)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }
@@ -608,6 +668,8 @@ pub struct ListEntitiesClimateResponse<'a> {
     pub visual_target_temperature_step: f32,
     #[femtopb(enumeration, tag = 20)]
     pub entity_category: EnumValue<EntityCategory>,
+    #[femtopb(uint32, tag = 26)]
+    pub device_id: u32,
     #[femtopb(uint32, tag = 27)]
     pub feature_flags: u32,
     #[femtopb(unknown_fields)]
@@ -626,6 +688,8 @@ pub struct ClimateStateResponse<'a> {
     pub target_temperature: f32,
     #[femtopb(enumeration, tag = 8)]
     pub action: EnumValue<ClimateAction>,
+    #[femtopb(uint32, tag = 16)]
+    pub device_id: u32,
     #[femtopb(unknown_fields)]
     pub unknown_fields: femtopb::UnknownFields<'a>,
 }

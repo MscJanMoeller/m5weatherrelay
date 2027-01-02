@@ -2,7 +2,7 @@
 
 use femtopb::{EnumValue, Message, Repeated};
 
-use crate::entity::{Category, ClimateMode, Command, Entities, Kind, Text, Value};
+use crate::entity::{Category, ClimateMode, Command, Entities, Entity, Kind, Text, Value};
 use crate::message::{self, ColorMode, EntityCategory};
 use crate::transport::Transport;
 
@@ -17,6 +17,7 @@ pub fn write_listing(
     index: usize,
 ) -> Option<usize> {
     let entity = entities.entity(index)?;
+    let device_id = entity.device_id;
     let entity_category = EnumValue::Known(match entity.category {
         Category::Primary => EntityCategory::None,
         Category::Config => EntityCategory::Config,
@@ -38,6 +39,7 @@ pub fn write_listing(
                 device_class,
                 state_class: EnumValue::Known(state_class),
                 entity_category,
+                device_id,
                 ..Default::default()
             },
         ),
@@ -48,6 +50,7 @@ pub fn write_listing(
                 name: &entity.name,
                 device_class,
                 entity_category,
+                device_id,
                 ..Default::default()
             },
         ),
@@ -58,6 +61,7 @@ pub fn write_listing(
                 name: &entity.name,
                 device_class,
                 entity_category,
+                device_id,
                 ..Default::default()
             },
         ),
@@ -68,6 +72,7 @@ pub fn write_listing(
                 key: entity.key,
                 name: &entity.name,
                 entity_category,
+                device_id,
                 ..Default::default()
             },
             message::ListEntitiesSelectResponse::OPTIONS_FIELD,
@@ -81,6 +86,7 @@ pub fn write_listing(
                 name: &entity.name,
                 entity_category,
                 max_length,
+                device_id,
                 ..Default::default()
             },
         ),
@@ -91,6 +97,7 @@ pub fn write_listing(
                 name: &entity.name,
                 entity_category,
                 device_class,
+                device_id,
                 ..Default::default()
             },
         ),
@@ -101,6 +108,7 @@ pub fn write_listing(
                 name: &entity.name,
                 entity_category,
                 device_class,
+                device_id,
                 ..Default::default()
             },
         ),
@@ -121,6 +129,7 @@ pub fn write_listing(
                 entity_category,
                 unit_of_measurement: unit,
                 device_class,
+                device_id,
                 ..Default::default()
             },
         ),
@@ -137,6 +146,7 @@ pub fn write_listing(
                     name: &entity.name,
                     supported_color_modes: Repeated::from_slice(&[EnumValue::Known(mode)]),
                     entity_category,
+                    device_id,
                     ..Default::default()
                 },
             )
@@ -154,6 +164,7 @@ pub fn write_listing(
                 device_class,
                 entity_category,
                 supports_stop: stop,
+                device_id,
                 ..Default::default()
             },
         ),
@@ -165,6 +176,7 @@ pub fn write_listing(
                 supports_speed: speeds > 0,
                 supported_speed_count: i32::from(speeds),
                 entity_category,
+                device_id,
                 ..Default::default()
             },
         ),
@@ -175,6 +187,7 @@ pub fn write_listing(
                 name: &entity.name,
                 entity_category,
                 supports_open: open,
+                device_id,
                 ..Default::default()
             },
         ),
@@ -186,6 +199,7 @@ pub fn write_listing(
                 name: &entity.name,
                 entity_category,
                 device_class,
+                device_id,
                 ..Default::default()
             },
             message::ListEntitiesEventResponse::OPTIONS_FIELD,
@@ -220,6 +234,7 @@ pub fn write_listing(
                     visual_target_temperature_step: step,
                     entity_category,
                     feature_flags,
+                    device_id,
                     ..Default::default()
                 },
             )
@@ -234,13 +249,15 @@ pub fn write_state(
     index: usize,
 ) -> Option<usize> {
     let value = entities.reading(index)?;
-    let key = entities.entity(index)?.key;
+    let Entity { key, device_id, .. } = entities.entity(index)?;
     let (id, text) = match value {
         Value::Sensor(value) => {
-            return send_number_state(transport, message::SENSOR_STATE_RESPONSE, key, value);
+            let id = message::SENSOR_STATE_RESPONSE;
+            return send_number_state(transport, id, key, device_id, value);
         }
         Value::Number(value) => {
-            return send_number_state(transport, message::NUMBER_STATE_RESPONSE, key, value);
+            let id = message::NUMBER_STATE_RESPONSE;
+            return send_number_state(transport, id, key, device_id, value);
         }
         Value::BinarySensor(value) => {
             return transport.send(
@@ -249,6 +266,7 @@ pub fn write_state(
                     key,
                     state: value.unwrap_or_default(),
                     missing_state: value.is_none(),
+                    device_id,
                     ..Default::default()
                 },
             );
@@ -260,6 +278,7 @@ pub fn write_state(
                     key,
                     state: value.unwrap_or_default(),
                     missing_state: value.is_none(),
+                    device_id,
                     ..Default::default()
                 },
             );
@@ -277,6 +296,7 @@ pub fn write_state(
                     state: on,
                     brightness: brightness.unwrap_or_default(),
                     color_mode: EnumValue::Known(mode),
+                    device_id,
                     ..Default::default()
                 },
             );
@@ -291,6 +311,7 @@ pub fn write_state(
                     key,
                     position,
                     current_operation: EnumValue::Known(operation),
+                    device_id,
                     ..Default::default()
                 },
             );
@@ -302,6 +323,7 @@ pub fn write_state(
                     key,
                     state: on,
                     speed_level: i32::from(speed),
+                    device_id,
                     ..Default::default()
                 },
             );
@@ -312,6 +334,7 @@ pub fn write_state(
                 &message::LockStateResponse {
                     key,
                     state: EnumValue::Known(state),
+                    device_id,
                     ..Default::default()
                 },
             );
@@ -331,6 +354,7 @@ pub fn write_state(
                     current_temperature: current.unwrap_or(f32::NAN),
                     target_temperature: target,
                     action: EnumValue::Known(action.unwrap_or_default()),
+                    device_id,
                     ..Default::default()
                 },
             );
@@ -345,18 +369,25 @@ pub fn write_state(
             key,
             state: text.as_deref().unwrap_or_default(),
             missing_state: text.is_none(),
+            device_id,
             ..Default::default()
         },
     )
 }
 
 /// Announces that an event of one of the entity's types happened.
-pub fn write_event(transport: &mut Transport, key: u32, event_type: &str) -> Option<usize> {
+pub fn write_event(
+    transport: &mut Transport,
+    device_id: u32,
+    key: u32,
+    event_type: &str,
+) -> Option<usize> {
     transport.send(
         message::EVENT_RESPONSE,
         &message::EventResponse {
             key,
             event_type,
+            device_id,
             ..Default::default()
         },
     )
@@ -457,6 +488,7 @@ fn send_number_state(
     transport: &mut Transport,
     id: u16,
     key: u32,
+    device_id: u32,
     value: Option<f32>,
 ) -> Option<usize> {
     transport.send(
@@ -465,9 +497,66 @@ fn send_number_state(
             key,
             state: value.unwrap_or_default(),
             missing_state: value.is_none(),
+            device_id,
             ..Default::default()
         },
     )
+}
+
+/// Sends the device info followed by the sub-devices.
+///
+/// Like options, they are not held anywhere: the application hands them out once to learn their
+/// length and once to write them.
+pub fn write_device_info(
+    transport: &mut Transport,
+    info: &message::DeviceInfoResponse<'_>,
+    entities: Option<&dyn Entities>,
+) -> Option<usize> {
+    let tag = message::varint(message::DeviceInfoResponse::DEVICES_FIELD << 3 | 2);
+    let each = |write: &mut dyn FnMut(&message::SubDeviceInfo<'_>)| {
+        let Some(entities) = entities else { return };
+        let mut index = 0;
+        while let Some(device) = entities.sub_device(index) {
+            write(&message::SubDeviceInfo {
+                device_id: device.id,
+                name: &device.name,
+                ..Default::default()
+            });
+            index += 1;
+        }
+    };
+    let mut devices_len = 0;
+    each(&mut |device| {
+        let len = device.encoded_len();
+        devices_len += tag.len() + message::varint(len).len() + len;
+    });
+    let len = info.encoded_len();
+    transport.write_message(message::DEVICE_INFO_RESPONSE, len + devices_len, |buf| {
+        let (head, mut rest) = buf.split_at_mut(len);
+        let mut cursor = head;
+        // The buffer has exactly the encoded length.
+        let _ = info.encode(&mut cursor);
+        each(&mut |device| {
+            let length = message::varint(device.encoded_len());
+            put(&mut rest, &tag);
+            put(&mut rest, &length);
+            if let Some((to, tail)) =
+                core::mem::take(&mut rest).split_at_mut_checked(device.encoded_len())
+            {
+                let mut cursor = to;
+                let _ = device.encode(&mut cursor);
+                rest = tail;
+            }
+        });
+    })
+}
+
+/// Writes `part` to the start of `rest`, if it fits, and moves past it.
+fn put(rest: &mut &mut [u8], part: &[u8]) {
+    if let Some((to, tail)) = core::mem::take(rest).split_at_mut_checked(part.len()) {
+        to.copy_from_slice(part);
+        *rest = tail;
+    }
 }
 
 /// Sends `message` followed by the entity's options in the repeated string field `field`.
@@ -496,12 +585,7 @@ fn send_with_options<'m, M: Message<'m>>(
         entities.options(index, &mut |option| {
             let length = message::varint(option.len());
             for part in [&[tag][..], &length, option.as_bytes()] {
-                if let Some((to, tail)) =
-                    core::mem::take(&mut rest).split_at_mut_checked(part.len())
-                {
-                    to.copy_from_slice(part);
-                    rest = tail;
-                }
+                put(&mut rest, part);
             }
         });
     })

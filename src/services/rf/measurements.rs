@@ -7,11 +7,15 @@
 
 use core::time::Duration;
 
-use heapless::Vec;
-use rf_sensor::model::{DeviceId, Measurement, MeasurementKind, Sample};
+use heapless::{String, Vec};
+use rf_sensor::model::{
+    AttributeKind, AttributeValue, DeviceId, Measurement, MeasurementKind, Sample,
+};
 
 pub const DEVICE_CAPACITY: usize = 16;
 const KIND_COUNT: usize = 11;
+/// The longest firmware version kept; a longer one is dropped.
+const FIRMWARE_CAPACITY: usize = 16;
 /// The label of the home sensor.
 const HOME_ALIAS: [u8; 2] = *b"01";
 
@@ -61,8 +65,10 @@ pub struct Device {
     capabilities: &'static [MeasurementKind],
     stale_after_ms: Option<u64>,
     values: [Option<Measurement>; KIND_COUNT],
-    last_seen_ms: u64,
+    /// `None` for a sensor only remembered from before the start.
+    last_seen_ms: Option<u64>,
     signal_dbm: Option<i16>,
+    firmware: Option<String<FIRMWARE_CAPACITY>>,
 }
 
 impl Device {
@@ -80,10 +86,16 @@ impl Device {
         self.capabilities
     }
 
-    /// When the device was last heard, in milliseconds since boot (`Instant::as_millis`). The
-    /// clock service turns that into a Unix time.
-    pub fn last_seen_ms(&self) -> u64 {
+    /// When the device was last heard, in milliseconds since boot (`Instant::as_millis`), or
+    /// `None` if it was not heard since. The clock service turns that into a Unix time.
+    pub fn last_seen_ms(&self) -> Option<u64> {
         self.last_seen_ms
+    }
+
+    /// The firmware version of the last packet; it does not go stale. `None` if the sensor
+    /// sent none, or was not heard since the start.
+    pub fn firmware_version(&self) -> Option<&str> {
+        self.firmware.as_deref()
     }
 }
 
@@ -154,13 +166,18 @@ impl Measurements {
         self.home_sensor = home_sensor;
         let new = home_sensor.and_then(|id| self.devices.iter().position(|d| d.id == id));
         if let Some(new) = new {
-            let previous = self.devices[new].alias;
-            if let Some(holder) = self.devices.iter_mut().find(|d| d.alias == HOME_ALIAS) {
-                holder.alias = previous;
-            }
-            self.devices[new].alias = HOME_ALIAS;
+            self.take_home_alias(new);
         }
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Gives the device at `position` the alias `01`; its holder, if any, gets the one given up.
+    fn take_home_alias(&mut self, position: usize) {
+        let previous = self.devices[position].alias;
+        if let Some(holder) = self.devices.iter_mut().find(|d| d.alias == HOME_ALIAS) {
+            holder.alias = previous;
+        }
+        self.devices[position].alias = HOME_ALIAS;
     }
 
     /// Changes with every accepted update, so a reader can tell whether it has seen the latest.
@@ -187,13 +204,15 @@ impl Measurements {
         self.devices.iter().find(|device| device.id == id)
     }
 
+    /// A device not heard since the start is of unknown freshness, and stale once its timeout
+    /// has passed since then.
     pub fn freshness(&self, device: &Device, now_ms: u64) -> Freshness {
         match device.stale_after_ms {
-            Some(timeout) if now_ms.saturating_sub(device.last_seen_ms) >= timeout => {
+            Some(timeout) if now_ms.saturating_sub(device.last_seen_ms.unwrap_or(0)) >= timeout => {
                 Freshness::Stale
             }
-            Some(_) => Freshness::Fresh,
-            None => Freshness::Unknown,
+            Some(_) if device.last_seen_ms.is_some() => Freshness::Fresh,
+            _ => Freshness::Unknown,
         }
     }
 
@@ -251,25 +270,14 @@ impl Measurements {
         stale_after: Option<Duration>,
         now_ms: u64,
     ) -> Result<UpdateOutcome, UpdateError> {
-        let stale_after_ms =
-            stale_after.map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
         let id = sample.device();
         let position = self.devices.iter().position(|device| device.id == id);
-        if let Some(position) = position {
-            if self.devices[position].capabilities != capabilities {
+        match position {
+            Some(position) if self.devices[position].capabilities != capabilities => {
                 return Err(UpdateError::CapabilitiesChanged);
             }
-        } else {
-            let reserve_home = self.home_sensor.is_some()
-                && self.home_sensor != Some(id)
-                && !self
-                    .devices
-                    .iter()
-                    .any(|device| Some(device.id) == self.home_sensor);
-            if self.devices.is_full() || (reserve_home && self.devices.len() == DEVICE_CAPACITY - 1)
-            {
-                return Err(UpdateError::CapacityExceeded);
-            }
+            None if !self.has_room_for(id) => return Err(UpdateError::CapacityExceeded),
+            _ => {}
         }
 
         let mut values = [None; KIND_COUNT];
@@ -287,46 +295,116 @@ impl Measurements {
         if let Some(error) = error {
             return Err(error);
         }
-
-        if let Some(position) = position {
-            let device = &mut self.devices[position];
-            device.values = values;
-            device.last_seen_ms = now_ms;
-            device.stale_after_ms = stale_after_ms;
-            self.generation = self.generation.wrapping_add(1);
-            Ok(UpdateOutcome::Existing)
-        } else {
-            if self.home_pending() {
-                self.home_sensor = Some(id);
+        let mut firmware = None;
+        sample.for_each_attribute(&mut |attribute| {
+            if let (AttributeKind::FirmwareVersion, AttributeValue::Text(version)) =
+                (attribute.kind, attribute.value)
+            {
+                firmware = String::try_from(version).ok();
             }
-            let alias = if self.home_sensor == Some(id) {
-                // The label of the home sensor goes to the new device; its holder, if any, gets
-                // another one.
-                if let Some(holder) = self.devices.iter_mut().find(|d| d.alias == HOME_ALIAS) {
-                    holder.alias = alias(self.next_alias);
-                    self.next_alias += 1;
-                }
-                HOME_ALIAS
-            } else {
-                let alias = alias(self.next_alias);
-                self.next_alias += 1;
-                alias
-            };
-            self.devices
-                .push(Device {
-                    id,
-                    alias,
-                    capabilities,
-                    stale_after_ms,
-                    values,
-                    last_seen_ms: now_ms,
-                    signal_dbm: None,
-                })
-                .map_err(|_| UpdateError::CapacityExceeded)?;
+        });
+
+        if self.home_pending() {
+            self.home_sensor = Some(id);
+            if let Some(position) = position {
+                self.take_home_alias(position);
+            }
+        }
+        let (position, outcome) = match position {
+            Some(position) => (position, UpdateOutcome::Existing),
+            None => {
+                let position = self.add(id, capabilities)?;
+                let alias = self.devices[position].alias;
+                (position, UpdateOutcome::Discovered(alias))
+            }
+        };
+        let device = &mut self.devices[position];
+        device.values = values;
+        device.firmware = firmware;
+        device.last_seen_ms = Some(now_ms);
+        device.stale_after_ms = millis(stale_after);
+        self.generation = self.generation.wrapping_add(1);
+        Ok(outcome)
+    }
+
+    /// Adds a sensor heard before the start, which has no values until it is heard again.
+    pub fn remember(
+        &mut self,
+        id: DeviceId,
+        capabilities: &'static [MeasurementKind],
+        stale_after: Option<Duration>,
+    ) {
+        if self.device(id).is_none()
+            && self.has_room_for(id)
+            && let Ok(position) = self.add(id, capabilities)
+        {
+            self.devices[position].stale_after_ms = millis(stale_after);
             self.generation = self.generation.wrapping_add(1);
-            Ok(UpdateOutcome::Discovered(alias))
         }
     }
+
+    /// Removes the devices not heard since the start, except the home sensor. Returns whether
+    /// there were any.
+    pub fn remove_unheard(&mut self) -> bool {
+        let count = self.devices.len();
+        let home = self.home_sensor;
+        self.devices
+            .retain(|device| device.last_seen_ms.is_some() || Some(device.id) == home);
+        let removed = self.devices.len() != count;
+        if removed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        removed
+    }
+
+    /// Whether a new device `id` fits; a slot is kept for the home sensor.
+    fn has_room_for(&self, id: DeviceId) -> bool {
+        let reserve_home = self.home_sensor.is_some()
+            && self.home_sensor != Some(id)
+            && !self
+                .devices
+                .iter()
+                .any(|device| Some(device.id) == self.home_sensor);
+        !(self.devices.is_full() || (reserve_home && self.devices.len() == DEVICE_CAPACITY - 1))
+    }
+
+    /// Appends a device that was not heard yet and returns its position.
+    fn add(
+        &mut self,
+        id: DeviceId,
+        capabilities: &'static [MeasurementKind],
+    ) -> Result<usize, UpdateError> {
+        let alias = if self.home_sensor == Some(id) {
+            // The label of the home sensor goes to the new device; its holder, if any, gets
+            // another one.
+            if let Some(holder) = self.devices.iter_mut().find(|d| d.alias == HOME_ALIAS) {
+                holder.alias = alias(self.next_alias);
+                self.next_alias += 1;
+            }
+            HOME_ALIAS
+        } else {
+            let alias = alias(self.next_alias);
+            self.next_alias += 1;
+            alias
+        };
+        self.devices
+            .push(Device {
+                id,
+                alias,
+                capabilities,
+                stale_after_ms: None,
+                values: [None; KIND_COUNT],
+                last_seen_ms: None,
+                signal_dbm: None,
+                firmware: None,
+            })
+            .map_err(|_| UpdateError::CapacityExceeded)?;
+        Ok(self.devices.len() - 1)
+    }
+}
+
+fn millis(duration: Option<Duration>) -> Option<u64> {
+    duration.map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn alias(number: u16) -> [u8; 2] {
@@ -375,6 +453,7 @@ pub(crate) mod test_support {
     pub struct TestSample {
         pub id: DeviceId,
         pub values: std::vec::Vec<Measurement>,
+        pub firmware: Option<&'static str>,
     }
 
     impl Sample for TestSample {
@@ -388,7 +467,14 @@ pub(crate) mod test_support {
             }
         }
 
-        fn for_each_attribute<'a>(&'a self, _: &mut impl FnMut(Attribute<'a>)) {}
+        fn for_each_attribute<'a>(&'a self, f: &mut impl FnMut(Attribute<'a>)) {
+            if let Some(version) = self.firmware {
+                f(Attribute {
+                    kind: AttributeKind::FirmwareVersion,
+                    value: AttributeValue::Text(version),
+                });
+            }
+        }
     }
 
     pub fn number(kind: MeasurementKind, value: f32) -> Measurement {
@@ -399,6 +485,7 @@ pub(crate) mod test_support {
         TestSample {
             id: id(device),
             values: vec![],
+            firmware: None,
         }
     }
 
@@ -418,6 +505,7 @@ pub(crate) mod test_support {
                 number(MeasurementKind::BatteryVoltage, 1.32),
                 number(MeasurementKind::SupercapVoltage, 4.85),
             ],
+            firmware: Some("1.6.0"),
         }
     }
 }
@@ -523,6 +611,7 @@ mod tests {
         let other = super::test_support::TestSample {
             id: id(2),
             values: vec![number(MeasurementKind::Humidity, 30.0)],
+            firmware: None,
         };
         assert_eq!(
             measurements.update(&other, &TEMPERATURE_ONLY, None, 1),
@@ -617,6 +706,44 @@ mod tests {
             .iter()
             .map(|device| (device.id().device, device.alias()))
             .collect()
+    }
+
+    #[test]
+    fn remembered_sensors_have_no_values_until_heard_and_then_become_home() {
+        let mut measurements = Measurements::adopting_home();
+        let timeout = timeout_ms(1000);
+        for n in 1..=2 {
+            measurements.remember(id(n), &ALL_KINDS, timeout);
+        }
+        assert_eq!(aliases(&measurements), [(1, *b"02"), (2, *b"03")]);
+        assert_eq!(measurements.home_sensor(), None);
+        let device = measurements.device(id(2)).unwrap();
+        assert_eq!(device.last_seen_ms(), None);
+        assert_eq!(measurements.freshness(device, 999), Freshness::Unknown);
+        assert_eq!(measurements.freshness(device, 1000), Freshness::Stale);
+        assert_eq!(
+            measurements.update(&sample(2), &ALL_KINDS, timeout, 1500),
+            Ok(UpdateOutcome::Existing)
+        );
+        assert_eq!(temperature(&measurements, 2, 1500), Some(21.4));
+        assert_eq!(measurements.home_sensor(), Some(id(2)));
+        assert_eq!(aliases(&measurements), [(1, *b"02"), (2, *b"01")]);
+    }
+
+    #[test]
+    fn cleaning_up_removes_the_sensors_not_heard_but_keeps_the_home_sensor() {
+        let mut measurements = Measurements::new(Some(id(1)));
+        for n in 1..=3 {
+            measurements.remember(id(n), &TEMPERATURE_ONLY, None);
+        }
+        measurements
+            .update(&empty(3), &TEMPERATURE_ONLY, None, 0)
+            .unwrap();
+        let generation = measurements.generation();
+        assert!(measurements.remove_unheard());
+        assert_eq!(aliases(&measurements), [(1, *b"01"), (3, *b"03")]);
+        assert_ne!(measurements.generation(), generation);
+        assert!(!measurements.remove_unheard());
     }
 
     #[test]

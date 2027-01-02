@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use esphome_api_embedded::{
     Category, ClimateAction, ClimateMode, Command, CoverOperation, Entities, Entity, Identity,
-    Kind, LockAction, LockState, LogLevel, Session, StateClass, Text, Value,
+    Kind, LockAction, LockState, LogLevel, Session, StateClass, SubDevice, Text, Value,
 };
 
 const IDENTITY: Identity = Identity {
@@ -34,6 +34,8 @@ const THERMOSTAT_MODES: &[ClimateMode] = &[ClimateMode::Off, ClimateMode::Heat, 
 const LABEL_LENGTH: u32 = 20;
 /// The key of the event entity; a key is 1000 plus the entity's index.
 const DOORBELL: u32 = 1013;
+/// The sub-device with the doorbell, the motion sensor and the temperature.
+const DOOR: u32 = 1;
 
 /// What clients can change.
 struct State {
@@ -233,11 +235,20 @@ impl Entities for Demo {
             ),
             _ => return None,
         };
+        let sub_device = (index == 0 || index == 2 || index == 13).then_some(DOOR);
         Some(Entity {
             key: 1000 + index as u32,
             name: name.try_into().ok()?,
             category,
             kind,
+            device_id: sub_device.unwrap_or(0),
+        })
+    }
+
+    fn sub_device(&self, index: usize) -> Option<SubDevice> {
+        (index == 0).then(|| SubDevice {
+            id: DOOR,
+            name: "Demo door".try_into().unwrap_or_default(),
         })
     }
 
@@ -387,7 +398,7 @@ fn serve(mut stream: TcpStream, shared: &Mutex<Shared>, entities: &Demo) -> std:
                     session.request_ping();
                 }
                 session.request_states();
-                if let Some(frame) = session.event_frame(DOORBELL, PRESSES[0]) {
+                if let Some(frame) = session.event_frame(DOOR, DOORBELL, PRESSES[0]) {
                     stream.write_all(frame)?;
                 }
                 for (level, line) in [

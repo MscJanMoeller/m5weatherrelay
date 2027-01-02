@@ -3,7 +3,7 @@
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex as Raw, watch::Receiver};
 
 use super::{
-    ApiKey, DeviceNames, HomeSensor, StorageStatus, UpdateError, WifiCredentials,
+    ApiKey, DeviceNames, HomeSensor, KnownSensors, StorageStatus, UpdateError, WifiCredentials,
     messages::Request, resources::Resources,
 };
 
@@ -66,6 +66,11 @@ impl SettingsHandle {
         self.0.loaded_wifi.wait().await
     }
 
+    /// The sensors heard before the start. Only the RF service takes them.
+    pub async fn loaded_sensors(&self) -> KnownSensors {
+        self.0.loaded_sensors.wait().await
+    }
+
     /// The single subscriber to changes of the device names.
     pub fn device_names_changes(&self) -> DeviceNamesReceiver {
         self.0
@@ -94,6 +99,11 @@ impl SettingsHandle {
     /// Persists the choice of the home sensor and publishes it to its subscriber.
     pub async fn set_home_sensor(&self, home_sensor: HomeSensor) -> Result<(), UpdateError> {
         self.call(Request::SetHomeSensor(home_sensor)).await
+    }
+
+    /// Persists the sensors heard so far, for the next start.
+    pub async fn set_known_sensors(&self, sensors: KnownSensors) -> Result<(), UpdateError> {
+        self.call(Request::SetKnownSensors(sensors)).await
     }
 
     /// Replaces the API key if `expected` is still the current one; with no key provisioned,

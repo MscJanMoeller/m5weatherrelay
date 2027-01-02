@@ -1,7 +1,9 @@
 //! The validated values of the device settings.
 
-use heapless::String;
+use heapless::{String, Vec};
 use zeroize::Zeroize;
+
+use crate::services::rf::DEVICE_CAPACITY;
 
 pub use improv_wifi_embedded::Credentials as WifiCredentials;
 
@@ -128,6 +130,10 @@ impl SensorId {
 /// sensor heard is adopted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeSensor(pub Option<SensorId>);
+
+/// The sensors heard before, in discovery order, so that they are known after a restart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnownSensors(pub Vec<SensorId, DEVICE_CAPACITY>);
 
 #[cfg(test)]
 mod tests {
