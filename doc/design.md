@@ -71,7 +71,7 @@ only read it.
 
 The ESPHome Native API needs no broker and no custom integration. The protocol is
 [esphome-api-embedded](../crates/esphome-api-embedded/README.md); the mapping is
-[`entities.rs`](../src/services/esphome/entities.rs).
+[`entities`](../src/services/esphome/entities/mod.rs).
 
 - Each sensor is a sub-device, its ID a hash of the sensor identity. The relay's
   own entities belong to the relay.
